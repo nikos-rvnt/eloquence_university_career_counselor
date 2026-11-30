@@ -1,6 +1,6 @@
 services:
 
-  university-counselor-app:
+  university-counselor-app-italian:
     image: cnr-university-counselor-italian:latest
     build:
       context: .
@@ -10,7 +10,7 @@ services:
       - OLLAMA_BASE_URL=http://ollama:11434
       - OLLAMA_HOST=http://ollama:11434
       - HF_HOME=/app/.cache/huggingface
-      - HF_HUB_OFFLINE=1
+      - HF_HUB_OFFLINE=0
       - TRANSFORMERS_OFFLINE=1
     ports:
       - "8000:8000"
@@ -37,7 +37,7 @@ services:
 
   ollama:
     image: ollama/ollama:latest
-    container_name: university-counselor-ollama
+    container_name: university-counselor-italian-ollama
     environment:
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility

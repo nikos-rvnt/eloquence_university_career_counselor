@@ -2,12 +2,16 @@ import os
 import traceback
 import json
 import re
+import threading
+import time
+import logging
+
+logger = logging.getLogger(__name__)
 
 os.environ.setdefault("HF_HOME", "/app/.cache/huggingface")
 os.environ.setdefault("HF_HUB_CACHE", "/app/.cache/huggingface/hub")
 os.environ.setdefault("TRANSFORMERS_CACHE", "/app/.cache/huggingface/transformers")
 os.environ.setdefault("SENTENCE_TRANSFORMERS_HOME", "/app/.cache/huggingface/sentence_transformers")
-# the following are enbaled after the models have been downloaded
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -15,7 +19,7 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 import sdialog
 from sdialog.agents import Agent
 from sdialog.personas import Persona
-from sdialog.server import Server
+from sdialog.server import Server  # noqa: F401  (kept for parity with original file)
 from sdialog.orchestrators import (
     BaseOrchestrator,
     BasePersistentOrchestrator,
@@ -23,6 +27,8 @@ from sdialog.orchestrators import (
     SimpleReflexOrchestrator,
 )
 from sdialog.evaluation import LLMJudgeYesNo
+from functools import lru_cache  # noqa: F401
+from pydantic import BaseModel  # noqa: F401
 from langchain_core.output_parsers import PydanticOutputParser
 
 import rag.recommendations as recommendations
@@ -35,8 +41,36 @@ import models
 def configure_application():
     sdialog.config.llm(f"ollama:{config.MODEL_URI}", base_url=config.OLLAMA_BASE_URL)
     sdialog.config.cache(True)
-
     os.makedirs(config.INDEX_CACHE_DIR, exist_ok=True)
+
+
+# Italian + English farewell tokens (word-boundary matched, case-insensitive).
+_farewell_re = re.compile(
+    r"\b(bye|goodbye|quit|exit|ciao|arrivederci|addio|basta|esci|chiudi|termina)\b",
+    re.IGNORECASE,
+)
+
+_main_llm = None
+
+
+def get_main_llm():
+    """LLM singleton, condiviso tra tutte le sessioni del processo."""
+    global _main_llm
+    if _main_llm is None:
+        _main_llm = llm.get_llm()
+    return _main_llm
+
+
+_app_configured = False
+
+
+def _ensure_configured() -> None:
+    """Esegue `configure_application()` una sola volta per processo."""
+    global _app_configured
+    if _app_configured:
+        return
+    configure_application()
+    _app_configured = True
 
 
 # schema
@@ -82,12 +116,12 @@ REQUIRED_SLOTS = {
 }
 
 ENTITY_DESCRIPTIONS = {
-    "NAME": "The first name of the user, if mentioned.",
-    "REGION": "Macro-region of Italy where the user lives, such as north, center, south, islands.",
-    "FIELD_OF_INTEREST": "University study area or academic interest such as computer science, psychology, arts, environmental science.",
-    "CAREER_GOAL": "Career plans after graduation such as research, industry, clinical practice, education, consulting, or public sector.",
-    "ACADEMIC_BACKGROUND": "Current or previous educational background such as high school, scientific high school, bachelor's degree, master's degree, engineering degree.",
-    "MOBILITY_PREFERENCE": "Preference regarding the willingness of the user to relocate or not for university studies.",
+    "NAME": "Il nome proprio dell'utente, se menzionato.",
+    "REGION": "Macro-regione italiana in cui vive l'utente: nord, centro, sud, isole.",
+    "FIELD_OF_INTEREST": "Area di studio universitaria o interesse accademico, ad esempio informatica, psicologia, arte, scienze ambientali.",
+    "CAREER_GOAL": "Obiettivi professionali dopo la laurea: ricerca, industria, pratica clinica, insegnamento, consulenza, settore pubblico.",
+    "ACADEMIC_BACKGROUND": "Livello di istruzione attuale o precedente: diploma di scuola superiore, liceo scientifico, laurea triennale, laurea magistrale, laurea in ingegneria.",
+    "MOBILITY_PREFERENCE": "Preferenza sulla disponibilità dell'utente a trasferirsi o meno per gli studi universitari.",
 }
 
 SLOT_ORDER = ["name", "academic_background", "field_of_interest", "career_goal", "region", "mobility_preference"]
@@ -100,7 +134,7 @@ CONFIRMATION_THRESHOLD = 0.6
 
 
 def check_profile_completeness(profile_state: models.UserProfileState):
-    """Check whether all required user profile slots are filled."""
+    """Verifica che tutti gli slot obbligatori del profilo siano compilati."""
     missing = []
     for slot in SLOT_ORDER:
         if REQUIRED_SLOTS[slot]["required"] and profile_state.profile[slot] is None:
@@ -115,7 +149,7 @@ def check_profile_completeness(profile_state: models.UserProfileState):
 
 
 def get_counseling_policy():
-    """Return the counseling policy, slot order, and required profile fields."""
+    """Restituisce la policy di orientamento, l'ordine degli slot e i campi obbligatori."""
     return {
         "goal": "Raccogliere il profilo dello studente e consigliare dipartimenti universitari adatti.",
         "required_slots": REQUIRED_SLOTS,
@@ -180,8 +214,7 @@ Ecco l'ultima frase dell'utente:
 
 class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
     """
-    User Profile Collection Orchestrator: Manages the collection of user profile information,
-    RIASEC interest assessment, and recommendation generation.
+    Orchestratore di raccolta profilo: gestisce profilo, RIASEC e raccomandazioni.
     """
 
     def __init__(self, dialogue_tracker: models.DialogueTurnsTracker):
@@ -195,27 +228,20 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
         self.started = False
         self._boot_message_sent = False
 
-        # Explicit state for the recommendation phase.
         self.profile_complete = False
         self.recommendation_ready = False
         self.recommendation_text = None
-
-        # Used by the Agent postprocessor to force the grounded recommendation text to be returned verbatim.
         self.force_recommendation_response = False
 
-        # RIASEC phase state (runs after the user profile state is complete).
         self.riasec_completed = False
-        self.current_riasec_idx = 0  # index of the question just asked [0,7] --> 8 = done
+        self.current_riasec_idx = 0
         self.riasec_goodbye_pending = False
 
-        # Store the full RAG result so follow-up questions can be answered with the same evidence that produced the recommendations.
         self.rag_result = None
 
-        # Follow-up Q&A state (post-recommendation).
         self.followup_response_text = None
         self.force_followup_response = False
 
-        # Force the exact RIASEC question text through postprocess.
         self.riasec_response_text = None
         self.force_riasec_response = False
 
@@ -225,6 +251,9 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
         self.riasec_completed = False
         self.current_riasec_idx = 0
         self.riasec_goodbye_pending = False
+
+        self.riasec_response_text = None
+        self.force_riasec_response = False
 
         self.rag_result = None
         self.followup_response_text = None
@@ -240,16 +269,9 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
         self.recommendation_text = None
         self.force_recommendation_response = False
 
-        # Force the exact RIASEC question text through postprocess.
-        self.riasec_response_text = None
-        self.force_riasec_response = False
-
         self.profile_state.reset()
 
     def get_welcome_message(self):
-        """
-        Returns the welcome message to be sent to the user when the conversation starts.
-        """
         if not self._boot_message_sent:
             self._boot_message_sent = True
             self.started = True
@@ -271,26 +293,20 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
         return recommendations.retrieve_universities(self.profile_state.profile, riasec=self.profile_state.riasec)
 
     def lowest_confidence_filled_slot(self):
-        """
-        Returns the slot with the lowest confidence among the filled slots,
-         or None if all filled slots have confidence above the threshold.
-        """
         candidates = [
             slot
             for slot in SLOT_ORDER
             if self.profile_state.profile.get(slot) is not None
             and self.profile_state.confidence.get(slot, 0.0) < CONFIRMATION_THRESHOLD
         ]
-
         if not candidates:
             return None
-
         return min(candidates, key=lambda s: self.profile_state.confidence.get(s, 0.0))
 
     def generate_question(self, missing_slots):
         """
-        Determines which slot(s) to ask about next, based on SLOT_ORDER and the list of missing slots.
-         Returns a string starting with "[REPHRASE] " so that the Agent will rephrase it naturally.
+        Restituisce un'istruzione `[REPHRASE] …` che l'Agent trasformerà in una
+        domanda naturale.
         """
         if "academic_background" in missing_slots and "field_of_interest" in missing_slots:
             hint = (
@@ -307,7 +323,6 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
             )
             return f"[REPHRASE] {hint}"
 
-        # Ask the first missing slot according to SLOT_ORDER
         for slot in SLOT_ORDER:
             if slot in missing_slots:
                 slot_hints = {
@@ -336,19 +351,24 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
                 hint = slot_hints[slot]
                 return f"[REPHRASE] {hint}"
 
-    # #### RIASEC helpers functions
+        return None
+
+    # riasec q
     def _build_riasec_question(self, idx: int, is_first: bool = False, is_retry: bool = False) -> str:
         """
-        Build a RIASEC question prompt for the Agent to rephrase naturally.
+        Costruisce il testo esatto della domanda RIASEC e lo forza tramite il
+        postprocessor. L'Agent non deve riformulare: il suo output viene
+        sostituito dal testo esatto.
         """
         question = extraction.RIASEC_QUESTIONS[idx]
         options = extraction.LIKERT_OPTIONS_TEXT
         total = len(extraction.RIASEC_QUESTIONS)
-        progress = f"[Domanda {idx + 1} / {total}]"
+        progress = f"[Domanda {idx + 1}/{total}]"
 
+        # Labels in a bulleted list, without internal numbering.
         options_lines = "\n".join(f"- {o.strip()}" for o in options.split(","))
 
-        parts = []
+        parts: list[str] = []
         if is_retry:
             parts.append(
                 "Mi dispiace, ma non sono riuscito a registrare la tua risposta "
@@ -366,24 +386,27 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
         body = f"{progress} {question}\n\n{options_lines}"
         full_text = ("\n\n".join(parts) + "\n\n" + body) if parts else body
 
-        # Force the exact text through the postprocessor; the Agent's own paraphrase (which is unreliable for non-English text) is discarded.
+        # Force the exact text through the postprocessor.
         self.riasec_response_text = full_text
         self.force_riasec_response = True
 
-        return {body}
+        return (
+            f"[REPHRASE] Presenta all'utente questa esatta domanda RIASEC, "
+            f"mantenendo invariate ogni parola, le opzioni e l'indicatore di "
+            f"progresso:\n\n{full_text}"
+        )
 
     def _handle_riasec_turn(self, utterance: str):
-        """Process one turn while the RIASEC phase is active."""
+        """Gestisce un turno durante la fase RIASEC."""
         total = len(extraction.RIASEC_QUESTIONS)
+        remaining = total - self.current_riasec_idx
 
-        # Goodbye handling
         if self.riasec_goodbye_pending:
             if self._is_goodbye(utterance):
                 return None
             self.riasec_goodbye_pending = False
         elif self._is_goodbye(utterance):
             self.riasec_goodbye_pending = True
-            remaining = total - self.current_riasec_idx
             return (
                 f"Capisco che potresti voler concludere la conversazione. "
                 f"Ti restano ancora {remaining} domanda/e sugli interessi "
@@ -391,7 +414,6 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
                 "Vuoi continuare o preferisci davvero dire arrivederci?"
             )
 
-        # ── Interpret the answer to the *currently displayed* question ─
         idx = self.current_riasec_idx
         print(f"[riasec] Answer for Q{idx + 1}/{total}: {utterance!r}")
 
@@ -399,10 +421,8 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
         print(f"[riasec] Q{idx + 1}/{total} valence = {valence}")
 
         if valence is None:
-            # Do NOT advance. Re-ask the SAME question with the retry preface.
             return self._build_riasec_question(idx, is_retry=True)
 
-        # Record the answer, advance.
         self.profile_state.riasec.valences[idx] = valence
         self.current_riasec_idx = idx + 1
         print(f"[riasec] Recorded. Progress = {self.current_riasec_idx}/{total}")
@@ -413,7 +433,6 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
         return self._build_riasec_question(self.current_riasec_idx, is_first=False)
 
     def _finalize_riasec_and_recommend(self):
-        """Compute scores + profile, persist on profile_state, run the RAG."""
         riasec = self.profile_state.riasec
 
         scores = extraction.compute_riasec_scores(riasec.valences)
@@ -433,24 +452,18 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
         self.riasec_completed = True
         return self._generate_recommendations()
 
+    # utility
     def _is_goodbye(self, utterance: str) -> bool:
-        """Detect if the user's utterance is a goodbye or exit request."""
+        """Rileva un saluto o richiesta di uscita, con word-boundary e cap di lunghezza."""
         if not utterance:
             return False
         text = utterance.casefold().strip()
         if len(text) > 40:
             return False
-        return bool(
-            re.search(
-                r"\b(bye|goodbye|quit|exit|stop|" r"ciao|arrivederci|addio|basta|esci|chiudi|termina)\b",
-                text,
-            )
-        )
+        return bool(_farewell_re.search(text))
 
     def _is_recommendation_followup(self, utterance: str) -> bool:
-        """
-        Detect requests for recommendations after profile collection without requiring another LLM call.
-        """
+        """Rileva richieste esplicite di ripetere l'elenco delle raccomandazioni."""
         text = utterance.casefold()
         phrases = [
             "waiting for your recommendations",
@@ -466,7 +479,6 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
             "i am waiting",
             "i'm waiting",
             "hurry up",
-            # Italian
             "aspetto le raccomandazioni",
             "aspetto le tue raccomandazioni",
             "dove sono le raccomandazioni",
@@ -485,15 +497,9 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
 
     def _generate_recommendation_followup_answer(self, utterance: str) -> str:
         """
-        Answer a follow-up question about the already-delivered recommendations, in particular capability/suitability questions
-        ("Am I really capable of studying X?", "Do I have the right background?", "Is this too hard for me?").
-
-        The answer is grounded in:
-          - the collected student profile,
-          - the RIASEC profile,
-          - the previously generated per-programme reasoning (`why_it_matches`) in `self.rag_result["validated_departments"]`.
-
-        The method must not invent admission requirements, curricula, workloads, or career outcomes that are not present in the context.
+        Risponde a una domanda di approfondimento sulle raccomandazioni,
+        in particolare su idoneità/capacità, ancorandosi al profilo, al RIASEC
+        e ai precedenti `why_it_matches`.
         """
         profile = self.profile_state.profile
         riasec = self.profile_state.riasec
@@ -593,17 +599,9 @@ Restituisci SOLO il testo della risposta, senza premesse né markdown.
             )
 
     def _generate_recommendations(self):
-        """
-        -> Run the recommendation pipeline exactly once when possible.
-        - On success, the grounded recommendation text is stored so it can
-        be returned verbatim on the current or a later recommendation request.
-        - On failure, profile collection is not restarted. A subsequent
-        recommendation request can retry the RAG pipeline.
-        """
-
         try:
             rag_result = self.recommend()
-            self.rag_result = rag_result  # keep it for follow-up Q&A
+            self.rag_result = rag_result
             recommendation_text = str(rag_result.get("recommendations", "")).strip()
 
             if not recommendation_text:
@@ -622,13 +620,13 @@ Restituisci SOLO il testo della risposta, senza premesse né markdown.
 
         except Exception as exc:
             print("Recommendation generation error:", exc)
-
-            self.recommendation_text = "Mi dispiace, al momento non riesco a recuperare le raccomandazioni universitarie. Ti chiedo di richiederle di nuovo."
+            self.recommendation_text = (
+                "Mi dispiace, al momento non riesco a recuperare le raccomandazioni "
+                "universitarie. Ti chiedo di richiederle di nuovo."
+            )
             self.recommendation_ready = False
             self.force_recommendation_response = True
-
             self.finished = False
-
             return self.recommendation_text
 
     def instruct(self, dialog, utterance):
@@ -637,17 +635,15 @@ Restituisci SOLO il testo della risposta, senza premesse né markdown.
             if not self.started:
                 self.started = True
                 self.profile_state.reset()
-
                 return (
                     "Ciao! Aiuto gli studenti a scegliere il percorso universitario "
                     "in base al loro background, ai loro interessi, obiettivi e vincoli.\n\n"
                     "Qual è il tuo attuale percorso di studi e quali aree di studio "
                     "ti interessano di più?"
                 )
-
             return None
 
-        # --> Post-recommendation phase
+        # Post-recommendation
         if self.post_recommendation:
             text = (utterance or "").casefold().strip()
 
@@ -671,7 +667,6 @@ Restituisci SOLO il testo della risposta, senza premesse né markdown.
                 "all good",
                 "i'm good",
                 "im good",
-                # Italian
                 "ciao",
                 "arrivederci",
                 "addio",
@@ -690,6 +685,8 @@ Restituisci SOLO il testo della risposta, senza premesse né markdown.
             ]
             if any(marker in text for marker in closing_markers):
                 self.post_recommendation = False
+                self.force_recommendation_response = False
+                self.force_followup_response = False
                 return (
                     "Prego, e in bocca al lupo per i tuoi studi! "
                     "Se in futuro avrai bisogno di altro, scrivimi pure. "
@@ -698,55 +695,54 @@ Restituisci SOLO il testo della risposta, senza premesse né markdown.
 
             if self._is_recommendation_followup(utterance):
                 self.force_recommendation_response = True
+                self.force_followup_response = False
                 return None
 
             answer = self._generate_recommendation_followup_answer(utterance)
             self.followup_response_text = answer
             self.force_followup_response = True
+            self.force_recommendation_response = False
             return answer
 
-        # Legacy finished branch (kept for safety)
+        # Legacy finished branch
         if self.finished:
             if self._is_recommendation_followup(utterance):
                 self.force_recommendation_response = True
+                self.force_followup_response = False
+            else:
+                self.force_recommendation_response = False
+                self.force_followup_response = False
             return None
 
-        # --> RIASEC phase
-        # Profile is complete but RIASEC is still running.
+        # RIASEC
         if self.profile_complete and not self.riasec_completed:
             return self._handle_riasec_turn(utterance)
 
-        # Now Profile and RIASEC are both complete. Reaching this branch means the previous `_generate_recommendations()`
-        # call failed, so we retry the RAG without re-asking any question.
         if self.profile_complete and self.riasec_completed:
             if self._is_goodbye(utterance):
                 return None
             return self._generate_recommendations()
 
-        # profile collection
+        # update profile
         extraction.update_profile_from_text(
-            utterance, profile_state=self.profile_state, dialogue_tracker=self.dialogue_tracker
+            utterance,
+            profile_state=self.profile_state,
+            dialogue_tracker=self.dialogue_tracker,
         )
 
         evaluation = self.evaluate_profile_completeness()
         if evaluation["complete"]:
-            # Infer gender from the user's name (unchanged).
             extraction.complete_gender_slot(self.profile_state)
-
-            # Profile complete → enter the RIASEC phase instead of the RAG.
             self.profile_complete = True
             self.current_riasec_idx = 0
-
             return self._build_riasec_question(idx=0, is_first=True)
 
-        # Ask for confirmation if a filled slot has insufficient confidence.
         low_conf_slot = self.lowest_confidence_filled_slot()
         if low_conf_slot is not None and self.profile_state.profile.get(low_conf_slot) is not None:
             pretty = low_conf_slot.replace("_", " ")
-
             return (
-                f"Just to confirm, I understood your {pretty} as "
-                f"'{self.profile_state.profile[low_conf_slot]}'. Is that correct?"
+                f"Confermo solo per sicurezza: ho capito il tuo {pretty} come "
+                f"'{self.profile_state.profile[low_conf_slot]}'. È corretto?"
             )
 
         missing_slots = evaluation["missing_slots"]
@@ -763,145 +759,158 @@ class SecureLengthOrchestrator(LengthOrchestrator):
         return super().instruct(dialog, utterance)
 
 
-# Module-level holder so the postprocessor can access the orchestrator created later inside `__main__`.
-global _profile_guard_ref
-
-
-def postprocess_counselor_response(output_text: str) -> str:
+def make_postprocess_fn(guard: ProfileCollectionOrchestrator):
     """
-    Ensure that the two LLM-generated, grounded texts are returned verbatim:
-      1. the recommendation list, and
-      2. the recommendation follow-up answer.
-
-    SDialog calls this with the Agent LLM output string. In both cases the
-    orchestrator has already produced the final user-visible text, so the
-    Agent must not paraphrase, summarise, or modify it.
+    Returns a postprocessor linked to a specific orchestrator.
+    The RIASEC text, the list of recommendations, and the in-depth response
+    must be returned to the user verbatim.
     """
-    guard = _profile_guard_ref
-    if guard is None:
+
+    def postprocess(output_text: str) -> str:
+        if guard.force_riasec_response and guard.riasec_response_text:
+            guard.force_riasec_response = False
+            return guard.riasec_response_text
+
+        if guard.force_recommendation_response and guard.recommendation_text:
+            guard.force_recommendation_response = False
+            return guard.recommendation_text
+
+        if guard.force_followup_response and guard.followup_response_text:
+            guard.force_followup_response = False
+            return guard.followup_response_text
+
         return output_text
 
-    if guard.force_recommendation_response and guard.recommendation_text:
-        guard.force_recommendation_response = False
-        return guard.recommendation_text
-
-    if guard.force_followup_response and guard.followup_response_text:
-        guard.force_followup_response = False
-        return guard.followup_response_text
-
-    if guard.force_riasec_response and guard.riasec_response_text:
-        guard.force_riasec_response = False
-        return guard.riasec_response_text
-
-    return output_text
+    return postprocess
 
 
-# run Counselor DM Server
+class CounselorSession:
+    """
+    It has its own orchestrators and its own Agent, but shares LLMs and
+    RAG models via module singletons. It is thread-safe, thanks to a
+    per-session lock.
+    """
+
+    def __init__(self, session_id: str):
+        _ensure_configured()
+
+        self.session_id = session_id
+        self.dialogue_tracker = models.DialogueTurnsTracker()
+        self.profile_guard = ProfileCollectionOrchestrator(self.dialogue_tracker)
+        self.created_at = time.time()
+        self.last_activity = self.created_at
+        self._lock = threading.Lock()
+
+        self.welcome_message = self.profile_guard.get_welcome_message()
+        if self.welcome_message:
+            self.dialogue_tracker.add_system_turn(self.welcome_message)
+
+        self._agent_chain = self._build_agent_chain()
+
+    def _build_agent_chain(self):
+        main_llm = get_main_llm()
+
+        ood_guard = OutOfDomainGuardOrchestrator(self.dialogue_tracker, model=main_llm)
+        length_guard = SecureLengthOrchestrator(min=5, max=20)
+        finish_reflex = SimpleReflexOrchestrator(
+            condition=lambda utt: bool(_farewell_re.search(utt or "")),
+            instruction=(
+                "Grazie per aver utilizzato il servizio di orientamento universitario. "
+                "Spero di esserti stato utile. Arrivederci!"
+            ),
+        )
+
+        agent = Agent(
+            persona=Persona(
+                name="Consulente Universitario",
+                role=(
+                    "Sei un consulente di orientamento universitario. "
+                    "Rispondi sempre e solo in italiano, indipendentemente dalla lingua "
+                    "in cui ti rivolgi l'utente o in cui sono scritti i prompt di sistema.\n\n"
+                    "L'applicazione controlla la raccolta del profilo, la valutazione "
+                    "degli interessi RIASEC e le raccomandazioni universitarie tramite "
+                    "orchestratori deterministici.\n\n"
+                    "Dopo che lo studente ha completato il profilo, gli farai 8 brevi "
+                    "domande di autoriflessione sui suoi interessi. Ogni domanda usa una "
+                    "scala Likert a 5 punti (Fortemente in disaccordo, In disaccordo, "
+                    "Neutro, D'accordo, Fortemente d'accordo). Le risposte servono a "
+                    "calcolare un profilo di interessi RIASEC (Realistico, Investigativo, "
+                    "Artistico, Sociale, Intraprendente, Convenzionale), che informa le "
+                    "raccomandazioni universitarie.\n\n"
+                    "Quando ricevi un'istruzione che inizia con '[REPHRASE]', riformulala "
+                    "in una domanda naturale e amichevole senza cambiarne il significato. "
+                    "Quando ti viene data una domanda RIASEC, mantieni invariati il testo "
+                    "della domanda e le cinque opzioni Likert.\n\n"
+                    "Non fare domande diverse da quelle che ti vengono indicate.\n\n"
+                    "Non inventare nomi di università, programmi, lauree, regioni o "
+                    "risultati di raccomandazione.\n\n"
+                ),
+            ),
+            name="Counselor",
+            think=False,
+            response_details=(
+                "Sii conciso, professionale e poni una sola domanda alla volta in base "
+                "all'ordine degli slot, agli slot mancanti e all'indice corrente delle "
+                "domande RIASEC. Rispondi sempre in italiano."
+            ),
+            tools=[get_counseling_policy],
+            model=main_llm,
+            postprocess_fn=make_postprocess_fn(self.profile_guard),
+        )
+
+        return agent | ood_guard | self.profile_guard | length_guard | finish_reflex
+
+    def send_message(self, text: str) -> str:
+        with self._lock:
+            self.last_activity = time.time()
+            self.dialogue_tracker.add_user_turn(text)
+
+            try:
+                reply = self._agent_chain(text)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Counselor chain error")
+                reply = (
+                    "Mi dispiace, si è verificato un errore durante l'elaborazione " f"del messaggio. Riprova. ({exc})"
+                )
+
+            if not reply:
+                if not self.profile_guard.riasec_completed and self.profile_guard.profile_complete:
+                    idx = self.profile_guard.current_riasec_idx
+                    reply = self.profile_guard._build_riasec_question(idx)
+                else:
+                    reply = "Mi dispiace, non ho capito. Potresti riformulare?"
+
+            self.dialogue_tracker.add_system_turn(reply)
+            return reply
+
+
 if __name__ == "__main__":
 
-    configure_application()
+    _ensure_configured()
 
-    # print("Model:", MODEL_URI)
-    # print("Starting server...")
-
-    # Server.serve(
-    #     [counselor],
-    #     port=1335,
-    #     host="0.0.0.0",
-    #     stateless=False,
-    # )
-
-    import threading
+    import threading as _threading
 
     def _warmup_models():
         try:
             print("[warmup] Loading GLiNER...")
-            extraction.get_extractor().model  # triggers lazy load in extraction.py
+            extraction.get_extractor().model
             print("[warmup] Loading retriever models...")
-            retriever = recommendations.get_retriever()  # triggers lazy construction in rag/recommendations.py
-            _ = retriever.embedding_model  # triggers lazy load in rag/retrieval.py
-            _ = retriever.reranker  # triggers lazy load in rag/retrieval.py
+            retriever = recommendations.get_retriever()
+            _ = retriever.embedding_model
+            _ = retriever.reranker
             print("[warmup] All models ready.")
-        except Exception as exc:
-            # never let a warm-up failure kill the app — the models will simply load on first use instead.
+        except Exception as exc:  # noqa: BLE001
             print("[warmup] Warm-up failed:", exc)
 
-    threading.Thread(target=_warmup_models, daemon=True).start()
+    _threading.Thread(target=_warmup_models, daemon=True).start()
 
-    main_llm = llm.get_llm()
-
-    dialogue_tracker = models.DialogueTurnsTracker()
-
-    ood_guard = OutOfDomainGuardOrchestrator(dialogue_tracker, model=main_llm)
-
-    profile_guard = ProfileCollectionOrchestrator(dialogue_tracker)
-    _profile_guard_ref = profile_guard
-    # length orchestrator
-    length_guard = SecureLengthOrchestrator(min=5, max=20)
-
-    _farewell_re = re.compile(
-        r"\b(bye|goodbye|quit|exit|ciao|arrivederci|addio|basta|esci|chiudi)\b",
-        re.IGNORECASE,
-    )
-    finish_reflex = SimpleReflexOrchestrator(
-        condition=lambda utt: bool(_farewell_re.search(utt or "")),
-        instruction=(
-            "Grazie per aver utilizzato il servizio di orientamento universitario. "
-            "Spero di esserti stato utile. Arrivederci!"
-        ),
-    )
-
-    # edw ein o man - wx aman
-    counselor = Agent(
-        persona=Persona(
-            name="Consulente Universitario",
-            role=(
-                "Sei un consulente di orientamento universitario. "
-                "Rispondi sempre e solo in italiano, indipendentemente dalla lingua "
-                "in cui ti rivolgi l'utente o in cui sono scritti i prompt di sistema.\n\n"
-                "L'applicazione controlla la raccolta del profilo, la valutazione "
-                "degli interessi RIASEC e le raccomandazioni universitarie tramite "
-                "orchestratori deterministici.\n\n"
-                "Dopo che lo studente ha completato il profilo, gli farai 8 brevi "
-                "domande di autoriflessione sui suoi interessi. Ogni domanda usa una "
-                "scala Likert a 5 punti (Fortemente in disaccordo, In disaccordo, "
-                "Neutro, D'accordo, Fortemente d'accordo). Le risposte servono a "
-                "calcolare un profilo di interessi RIASEC (Realistico, Investigativo, "
-                "Artistico, Sociale, Intraprendente, Convenzionale), che informa le "
-                "raccomandazioni universitarie.\n\n"
-                "Quando ricevi un'istruzione che inizia con '[REPHRASE]', riformulala "
-                "in una domanda naturale e amichevole senza cambiarne il significato. "
-                "Quando ti viene data una domanda RIASEC, mantieni invariati il testo "
-                "della domanda e le cinque opzioni Likert.\n\n"
-                "Non fare domande diverse da quelle che ti vengono indicate.\n\n"
-                "Non inventare nomi di università, programmi, lauree, regioni o "
-                "risultati di raccomandazione.\n\n"
-            ),
-        ),
-        name="Counselor",
-        think=False,
-        response_details=(
-            "Sii conciso, professionale e poni una sola domanda alla volta in base "
-            "all'ordine degli slot, agli slot mancanti e all'indice corrente delle "
-            "domande RIASEC. Rispondi sempre in italiano."
-        ),
-        tools=[get_counseling_policy],
-        model=main_llm,
-        postprocess_fn=postprocess_counselor_response,
-    )
-
-    # have the counselor agent pass through the OOD guard, profile guard, length guard, and finish reflex orchestrators
-    # counselor_agent acts as the orchestratos of the orchsetrators
-    counselor = counselor | ood_guard | profile_guard | length_guard | finish_reflex
+    session = CounselorSession(session_id="cli")
 
     print("\n\nUniversity Career Counselor is running...\n")
+    if session.welcome_message:
+        print("Counselor:", session.welcome_message)
 
-    boot = profile_guard.get_welcome_message()
-    if boot:
-        dialogue_tracker.add_system_turn(boot)
-        print("Counselor:", boot)
-
-    exit_words = [
+    exit_commands = {
         "quit",
         "exit",
         "bye bye",
@@ -916,14 +925,17 @@ if __name__ == "__main__":
         "esci",
         "chiudi",
         "grazie",
-        "grazie mille",
-    ]
+    }
+
     while True:
-        user_text = input("User: ")
-        dialogue_tracker.add_user_turn(user_text)
-        normalized = re.sub(r"[^a-zA-ZÀ-ÿ ]", "", user_text.casefold()).strip()
-        if normalized in exit_words:
+        try:
+            user_text = input("User: ")
+        except (EOFError, KeyboardInterrupt):
+            print()
             break
-        reply = counselor(user_text)
-        dialogue_tracker.add_system_turn(reply)
+
+        if user_text.strip().lower() in exit_commands:
+            break
+
+        reply = session.send_message(user_text)
         print("Counselor:", reply)

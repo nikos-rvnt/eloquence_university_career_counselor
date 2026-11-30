@@ -35,8 +35,8 @@ RUN chmod +x /app/docker-entrypoint.sh && mkdir -p /app/index_cache
 RUN python -c "\
 from sentence_transformers import SentenceTransformer, CrossEncoder; \
 from gliner import GLiNER; \
-SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2'); \
-CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2'); \
+SentenceTransformer('intfloat/multilingual-e5-large'); \
+CrossEncoder('vincolle/reranker-bert-italian-uncased-mmarco-mnrl'); \
 GLiNER.from_pretrained('urchade/gliner_multi-v2.1')"
 
 EXPOSE 8000
