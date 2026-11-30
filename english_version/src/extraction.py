@@ -830,7 +830,7 @@ RIASEC_LABELS = {
     "C": "Conventional",
 }
 
-LIKERT_OPTIONS_TEXT = "Strongly dislike, Dislike, Neutral, Like, Strongly like"
+LIKERT_OPTIONS_TEXT = " Strongly dislike: -2, Dislike: -1, Neutral: 0, Like: 1, Strongly like: 2"
 
 
 def compute_riasec_scores(valences: list) -> dict:
@@ -908,16 +908,71 @@ def _get_riasec_llm():
     return _RIASEC_LLM
 
 
+_LIKERT_FAST_MAP = {
+    "strongly dislike": -2,
+    "dislike": -1,
+    "neutral": 0,
+    "like": 1,
+    "strongly like": 2,
+    "1": -2,
+    "2": -1,
+    "3": 0,
+    "4": 1,
+    "5": 2,
+}
+
+
+def _normalize_likert_text(text: str) -> str:
+    import re as _re, unicodedata as _u
+
+    t = text.strip().lower()
+    t = _u.normalize("NFKD", t)
+    t = "".join(c for c in t if not _u.combining(c))
+    t = _re.sub(r"[^\w\s']", "", t)
+    t = _re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def _coerce_valence(val):
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if -2 <= val <= 2 else None
+    if isinstance(val, float):
+        return int(val) if val.is_integer() and -2 <= val <= 2 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.lower() in ("", "null", "none", "n/a", "na"):
+            return None
+        try:
+            return _coerce_valence(int(s))
+        except ValueError:
+            pass
+        try:
+            return _coerce_valence(float(s))
+        except ValueError:
+            pass
+        return _LIKERT_FAST_MAP.get(_normalize_likert_text(s))
+    return None
+
+
 def interpret_riasec_answer(question_idx: int, answer_text: str):
     """
     Map a free-text or Likert answer to a valence in {-2,-1,0,1,2}, or None.
-
-    None is stored in RIASECProfile.valences and then excluded from the
-    weighted sum by compute_riasec_scores.
     """
     if not answer_text or not answer_text.strip():
         return None
 
+    # Deterministic fast path — no LLM call for canonical answers.
+    normalized = _normalize_likert_text(answer_text)
+    for prefix in ("i ", "i'd say ", "i would say ", "i think ", "i feel ", "maybe ", "probably "):
+        if normalized.startswith(prefix):
+            normalized = normalized[len(prefix) :].strip()
+            break
+    if normalized in _LIKERT_FAST_MAP:
+        return _LIKERT_FAST_MAP[normalized]
+
+    # Slow path — LLM only for genuinely ambiguous text.
     question = RIASEC_QUESTIONS[question_idx]
     prompt = f"""You are scoring a student's answer to a RIASEC interest question.
 
@@ -927,20 +982,21 @@ Question asked:
 Student's answer:
 "{answer_text}"
 
-Interpret the answer as an interest score on the following scale:
+Interpret the answer as an interest score on this scale:
   -2 = Strong dislike
   -1 = Dislike
    0 = Neutral or mixed
    1 = Like
    2 = Strong like
 
-If the student answered with a 1-5 number, interpret:
+If the student answered with a number from 1 to 5, interpret it as:
   1 = Strong dislike, 2 = Dislike, 3 = Neutral, 4 = Like, 5 = Strong like.
 
 If the answer is empty, off-topic, asks a clarifying question, or cannot be
-interpreted as an interest level, return null for the valence.
+interpreted as an interest level, return null for valence.
 
-Return ONLY valid JSON in exactly this format:
+Return ONLY valid JSON in exactly this format (valence MUST be a JSON integer,
+not a string and not a decimal):
 {{"valence": <integer in [-2,-1,0,1,2] or null>}}
 """
 
@@ -953,12 +1009,13 @@ Return ONLY valid JSON in exactly this format:
             parsed = json.loads(repair_json(raw))
 
         val = parsed.get("valence") if isinstance(parsed, dict) else None
-        if isinstance(val, bool):
-            return None
-        if isinstance(val, int) and val in (-2, -1, 0, 1, 2):
-            return val
-        return None
+        result = _coerce_valence(val)
+
+        if result is None:
+            print(f"[riasec] Q{question_idx + 1}: could not coerce valence from {val!r} (raw: {raw!r})")
+
+        return result
 
     except Exception as exc:
-        print(f"[riasec] Failed to interpret answer: {exc}")
+        print(f"[riasec] Q{question_idx + 1}: interpretation failed: {exc}")
         return None

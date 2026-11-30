@@ -12,6 +12,8 @@ services:
       - HF_HOME=/app/.cache/huggingface
       - HF_HUB_OFFLINE=1
       - TRANSFORMERS_OFFLINE=1
+    ports:
+      - "8000:8000"
     volumes:
       - hf_cache:/app/.cache/huggingface     
       - ./italian_universities:/app/italian_universities:ro
