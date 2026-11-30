@@ -3,7 +3,7 @@
 
 ## University Career Counselor (CNR Pilot) — HTTP API
 
-A conversational career-counseling service that helps Italian students choose a university degree programme based on their profile and personality.
+A chat based career-counseling service that helps Italian students choose a university degree programme based on their profile and personality.
 
 The service collects a **student profile** (field of interest, region of living and willingness to relocate, career goals, academic background), administers an **8-question RIASEC interest assessment**, and retrieves **grounded university programme recommendations** from an Italian course catalogue using FAISS + reranking (Embedding model: "sentence-transformers/all-MiniLM-L6-v2", Reranking model: "cross-encoder/ms-marco-MiniLM-L-6-v2"). After recommendations are delivered, the counselor answers **follow-up questions** about capability, prerequisites, or suitability of the recommended university programme using only the retrieved evidence.
 
@@ -139,7 +139,7 @@ docker compose logs --tail=20 ollama
 Pull the LLM (replace with your `MODEL_URI`):
 
 ```bash
-docker compose exec ollama ollama pull gemma2:27b
+docker compose exec ollama ollama pull gemma4:26b
 ```
 
 Confirm the LLM is pulled:
@@ -464,7 +464,7 @@ docker compose down
 
 ```bash
 docker compose build
-docker compose exec ollama ollama pull gemma2:27b
+docker compose exec ollama ollama pull gemma4:26b
 ```
 
 **After changing any source file** (`src/*.py`): rebuild the image
@@ -498,18 +498,18 @@ docker compose build
 docker compose up -d ollama
 docker compose exec ollama ollama list
 docker compose exec ollama ollama pull gemma4:26b
-docker compose up university-counselor-app  - and to another terminal docker attach university-counselor-app
+docker compose up university-counselor-app  - and to another terminal python3 -i ./src/client.py
 ```
 ---
 
 
 ## 12. Tools used
 
-- **sdialog** — dialogue agent framework
-- **Ollama** — local LLM runtime
+- **SDialog** — Dialogue agent framework
+- **Ollama** — Local LLM runtime
 - **Hugging Face** — `sentence-transformers` and `transformers`
-- **GLiNER** — zero-shot named-entity recognition
-- **FAISS** — vector similarity search
+- **GLiNER** — Zero-shot named-entity recognition
+- **FAISS** — Vector similarity search
 - **Granian** — Rust-based ASGI server
 
 
