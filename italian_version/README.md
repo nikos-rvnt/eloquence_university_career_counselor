@@ -506,7 +506,7 @@ docker compose up university-counselor-app-italian  - and to another terminal py
 ## 12. Tools used
 
 - **SDialog** — Dialogue agent framework
-- **Ollama** — Local LLM runtime
+- **Ollama** — Local Backend LLM runtime
 - **Hugging Face** — `sentence-transformers` and `transformers`
 - **GLiNER** — Zero-shot named-entity recognition
 - **FAISS** — Vector similarity search

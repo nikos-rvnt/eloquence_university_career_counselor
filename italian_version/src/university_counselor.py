@@ -36,6 +36,7 @@ import extraction
 import llm
 import config
 import models
+import threading
 
 
 def configure_application():
@@ -51,13 +52,17 @@ _farewell_re = re.compile(
 )
 
 _main_llm = None
+_main_llm_lock = threading.Lock()
 
 
 def get_main_llm():
     """LLM singleton, condiviso tra tutte le sessioni del processo."""
     global _main_llm
     if _main_llm is None:
-        _main_llm = llm.get_llm()
+        with _main_llm_lock:
+            if _main_llm is None:  # double-checked
+                print("[server] Loading main LLM...")
+                _main_llm = llm.get_llm()
     return _main_llm
 
 

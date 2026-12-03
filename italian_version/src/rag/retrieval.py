@@ -7,6 +7,8 @@ import models
 from collections import defaultdict
 import os
 
+import threading
+
 os.environ.setdefault("HF_HOME", "/app/.cache/huggingface")
 os.environ.setdefault("HF_HUB_CACHE", "/app/.cache/huggingface/hub")
 os.environ.setdefault("TRANSFORMERS_CACHE", "/app/.cache/huggingface/transformers")
@@ -14,16 +16,6 @@ os.environ.setdefault("SENTENCE_TRANSFORMERS_HOME", "/app/.cache/huggingface/sen
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-
-
-def normalize_embeddings(vectors: np.ndarray):
-    """
-    Normalize embeddings to unit length for cosine similarity calculations.
-    """
-    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-    norms = np.maximum(norms, 1e-12)
-
-    return vectors / norms
 
 
 def get_allowed_study_regions(home_region: str | None, mobility_preference: str | None) -> set[str] | None:
@@ -69,7 +61,8 @@ class UniversityRAGRetriever:
 
         self._embedding_model = None
         self._reranker = None
-
+        self._embedding_lock = threading.Lock()
+        self._reranker_lock = threading.Lock()
         # self.embedding_model = SentenceTransformer(config.EMBEDDING_MODEL, device=config.DEVICE)
         # self.reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2", device=config.DEVICE)
 
@@ -84,15 +77,32 @@ class UniversityRAGRetriever:
         # self.build_index()
         self.load_index()
 
+        self._query_cache = {}
+        self._query_cache_lock = threading.Lock()
+
+    def _encode_query(self, query: str) -> np.ndarray:
+        key = hash(query)
+        with self._query_cache_lock:
+            cached = self._query_cache.get(key)
+        if cached is not None:
+            return cached
+        emb = self.embedding_model.encode([query], convert_to_numpy=True, normalize_embeddings=True)
+        with self._query_cache_lock:
+            if len(self._query_cache) > 512:
+                self._query_cache.clear()
+            self._query_cache[key] = emb
+        return emb
+
     @property
     def embedding_model(self):
         """
         Load the SentenceTransformer embedding model if it hasn't been loaded yet.
         """
         if self._embedding_model is None:
-            print("[retrieval] Loading SentenceTransformer...")
-            self._embedding_model = SentenceTransformer(config.EMBEDDING_MODEL, device=config.DEVICE)
-            print("[retrieval] SentenceTransformer ready.")
+            with self._embedding_lock:
+                if self._embedding_model is None:  # double-checked
+                    print("[retrieval] Loading SentenceTransformer...")
+                    self._embedding_model = SentenceTransformer(config.EMBEDDING_MODEL, device=config.DEVICE)
         return self._embedding_model
 
     @property
@@ -101,9 +111,11 @@ class UniversityRAGRetriever:
         Load the CrossEncoder reranker if it hasn't been loaded yet.
         """
         if self._reranker is None:
-            print("[retrieval] Loading CrossEncoder reranker...")
-            self._reranker = CrossEncoder(config.RERANK_MODEL, device=config.DEVICE)
-            print("[retrieval] CrossEncoder ready.")
+            with self._reranker_lock:
+                if self._reranker is None:  # double-checked
+                    print("[retrieval] Loading CrossEncoder reranker...")
+                    self._reranker = CrossEncoder(config.RERANK_MODEL, device=config.DEVICE)
+                    print("[retrieval] CrossEncoder ready.")
         return self._reranker
 
     def load_index(self) -> None:
@@ -559,8 +571,11 @@ class UniversityRAGRetriever:
         """
 
         query = self.build_query(profile)
-        query_embedding = self.embedding_model.encode([query], convert_to_numpy=True)
-        query_embedding = normalize_embeddings(query_embedding)
+        query_embedding = self._encode_query(query)
+        # query_embedding = self.embedding_model.encode(
+        #     [query], convert_to_numpy=True, normalize_embeddings=True, batch_size=1
+        # )
+        # query_embedding = normalize_embeddings(query_embedding)
 
         # Determine target educational level.
         target_level = self._target_study_level(profile.get("academic_background"))
@@ -575,7 +590,8 @@ class UniversityRAGRetriever:
 
         # Large candidate pool.
         # We retrieve substantially more than 3 programmes because many chunks may belong to the same programme.
-        candidate_k = max(top_k * 20, final_k * 50, 300)
+        # candidate_k = max(top_k * 20, final_k * 50, 300)
+        candidate_k = max(top_k * 15, final_k * 35, 250)  # old candidate_k value was rather heavy
 
         semantic_candidates = self._retrieve_by_regions(
             query_embedding=query_embedding,
@@ -599,6 +615,10 @@ class UniversityRAGRetriever:
 
         # Programme-level diversity before expensive reranking.
         compatible_candidates = self._diversify_by_programme(compatible_candidates, max_per_programme=3)
+        # ADDED PART to reduce complexity --> sort by semantic score and cap the pool sent to the reranker.
+        compatible_candidates.sort(key=lambda x: x[1], reverse=True)
+        RERANK_POOL = int(os.getenv("RERANK_POOL", "200"))
+        compatible_candidates = compatible_candidates[:RERANK_POOL]
         if not compatible_candidates:
             return []
 
@@ -606,7 +626,7 @@ class UniversityRAGRetriever:
 
         # Rerank only educationally compatible programmes.
         rerank_pairs = [(query, chunk.text) for chunk in candidates]
-        rerank_scores = self.reranker.predict(rerank_pairs)
+        rerank_scores = self.reranker.predict(rerank_pairs, batch_size=16)
         reranked = sorted(zip(candidates, rerank_scores), key=lambda item: float(item[1]), reverse=True)
 
         # Preserve multiple evidence chunks per programme.
@@ -631,6 +651,9 @@ class UniversityRAGRetriever:
                 expanded_compatible.append((chunk, semantic_score))
 
             expanded_compatible = self._diversify_by_programme(expanded_compatible, max_per_programme=3)
+            # ADDED PART to reduce complexity --> sort by semantic score and cap the pool sent to the reranker.
+            expanded_compatible.sort(key=lambda x: x[1], reverse=True)
+            expanded_compatible = expanded_compatible[:RERANK_POOL]
             if expanded_compatible:
                 expanded_chunks = [chunk for chunk, _ in expanded_compatible]
                 expanded_pairs = [(query, chunk.text) for chunk in expanded_chunks]

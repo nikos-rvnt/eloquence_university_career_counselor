@@ -28,16 +28,6 @@ def build_index_signature() -> str:
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
-def normalize_embeddings(vectors: np.ndarray):
-    """
-    Normalize the embeddings to unit length for cosine similarity calculations in FAISS.
-    """
-    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-    norms = np.maximum(norms, 1e-12)
-
-    return vectors / norms
-
-
 class UniversityIndexBuilder:
     """
     Class responsible for building and managing the FAISS index for university documents.
@@ -147,11 +137,10 @@ class UniversityIndexBuilder:
         if not texts:
             raise RuntimeError("All chunks are empty.")
 
-        embeddings = self.embedding_model.encode(texts, convert_to_numpy=True)
+        embeddings = self.embedding_model.encode(texts, convert_to_numpy=True, normalize_embeddings=True)
         if len(embeddings) == 0:
             raise RuntimeError("Embedding generation failed.")
 
-        embeddings = normalize_embeddings(embeddings)
         dimension = embeddings.shape[1]
 
         # build global FAISS index.

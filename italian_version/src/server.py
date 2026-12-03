@@ -18,7 +18,7 @@ the underlying calls non-blocking.
 import traceback
 
 from fastapi import FastAPI, HTTPException
-
+import anyio
 import university_counselor as uc
 from api_schemas import (
     ChatRequest,
@@ -33,6 +33,41 @@ from session_manager import SessionManager
 app = FastAPI(title="University Counselor API", version="1.0.0")
 
 session_manager = SessionManager()
+
+
+import extraction
+import llm
+import rag.recommendations as recommendations
+
+
+@app.on_event("startup")
+def _startup():
+    uc._ensure_configured()
+
+    # Eagerly load everything that is expensive and reused per request.
+    retriever = recommendations.get_retriever()
+    _ = retriever.embedding_model
+    _ = retriever.reranker
+    _ = llm.get_llm()  # text client
+    _ = llm.get_llm(format="json")  # selection client
+    _ = extraction.get_extractor().model  # GLiNER for slot extraction
+    print("[startup] All ML models resident.")
+
+
+@app.on_event("startup")
+async def _startup_async():
+    # Synchronous warmup — do the heavy, blocking work here (only once, before serving).
+    uc._ensure_configured()
+    retriever = recommendations.get_retriever()
+    _ = retriever.embedding_model
+    _ = retriever.reranker
+    _ = llm.get_llm()
+    _ = llm.get_llm(format="json")
+    _ = extraction.get_extractor().model
+    print("[startup] All ML models resident.")
+
+    # Shrink the FastAPI sync-handler thread pool.
+    anyio.to_thread.current_default_thread_limiter().total_tokens = 16
 
 
 def _build_view(session) -> dict:
@@ -162,5 +197,5 @@ def end_session(session_id: str):
 
 
 @app.get("/health", response_model=HealthResponse)
-def health_check():
+async def health_check():
     return HealthResponse(status="healthy", session_count=session_manager.count())

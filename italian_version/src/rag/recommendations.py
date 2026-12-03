@@ -1,20 +1,26 @@
 import config
 import models
 import rag.retrieval as retrieval
-
+import os
+import threading
 import json
 import llm
 from json_repair import repair_json
-
+from concurrent.futures import ThreadPoolExecutor
+from langchain_core.messages import SystemMessage, HumanMessage
 from dataclasses import dataclass, field
 
 # essential...
 _retriever_instance = None
+_retriever_lock = threading.Lock()
 
 MIN_RECOMMENDATIONS = 3
 MAX_RECOMMENDATIONS = 5
 
 MAX_SELECTION_CANDIDATES = 35
+
+_PIPELINE_SEM = threading.BoundedSemaphore(int(os.getenv("RECOMMENDER_CONCURRENCY", "3")))
+_LLM_SEM = threading.BoundedSemaphore(int(os.getenv("LLM_CONCURRENCY", "3")))
 
 
 @dataclass
@@ -44,8 +50,10 @@ def get_retriever():
     global _retriever_instance
     if _retriever_instance is None:
 
-        print("Building university retriever...")
-        _retriever_instance = retrieval.UniversityRAGRetriever()
+        with _retriever_lock:
+            if _retriever_instance is None:
+                print("Building university retriever...")
+                _retriever_instance = retrieval.UniversityRAGRetriever()
 
     return _retriever_instance
 
@@ -236,47 +244,11 @@ def _get_geographic_fit_context(profile: dict, candidate: ProgrammeCandidate) ->
     }
 
 
-def _generate_programme_explanation(
-    explanation_llm,
-    profile: dict,
-    candidate: ProgrammeCandidate,
-) -> str:
-    """
-    Generate an individualized explanation of why a programme
-    may suit the student.
-    The explanation must be grounded in:
-        1. The collected student profile.
-        2. The programme's authoritative metadata.
-        3. The retrieved programme evidence.
-
-    Unsupported matches must not be invented.
-    """
-
-    evidence = _format_candidate_evidence(candidate, max_chunks=3, max_chars_per_chunk=1800)
-    geographic_context = _get_geographic_fit_context(profile, candidate)
-
-    explanation_prompt = f"""Rispondi sempre e solo in italiano, indipendentemente dalla lingua del testo seguente.
+# ── Module-level: built ONCE, at import time ─────────────────────
+_EXPLANATION_SYSTEM_PROMPT = """Rispondi sempre e solo in italiano, indipendentemente dalla lingua del testo seguente.
 Sei un esperto consulente universitario.
 Il tuo compito è spiegare perché un determinato programma universitario può essere adatto a uno studente.
 Devi fornire una spiegazione individualizzata basata sul profilo raccolto dello studente e sulle evidenze effettive del programma.
-
-PROFILO DELLO STUDENTE:
-{json.dumps(profile, ensure_ascii=False, indent=2)}
-
-INFORMAZIONI SUL PROGRAMMA:
-{json.dumps({
-    "universita": candidate.university,
-    "programma": candidate.course,
-    "codice_corso": candidate.course_code,
-    "laurea": candidate.degree,
-    "regione": candidate.region,
-}, ensure_ascii=False, indent=2)}
-
-COMPATIBILITÀ GEOGRAFICA:
-{json.dumps(geographic_context, ensure_ascii=False, indent=2)}
-
-EVIDENZE RECUPERATE DAL PROGRAMMA:
-{evidence}
 
 ISTRUZIONI:
 1. Scrivi 2-4 frasi che spieghino le ragioni più forti per cui questo programma può essere adatto allo studente.
@@ -319,8 +291,53 @@ Scrivi direttamente allo studente con tono professionale e utile.
 Restituisci SOLO il testo della spiegazione, senza premesse né markdown.
 """
 
+
+def _generate_programme_explanation(
+    explanation_llm,
+    profile: dict,
+    candidate: ProgrammeCandidate,
+) -> str:
+    """
+    Generate an individualized explanation of why a programme
+    may suit the student.
+    The explanation must be grounded in:
+        1. The collected student profile.
+        2. The programme's authoritative metadata.
+        3. The retrieved programme evidence.
+
+    Unsupported matches must not be invented.
+    """
+    evidence = _format_candidate_evidence(candidate, max_chunks=3, max_chars_per_chunk=1800)
+    geographic_context = _get_geographic_fit_context(profile, candidate)
+
+    # Dynamic part. The PROFILE goes FIRST so that the 3–5 parallel
+    # explanation calls for the same student share a common prefix.
+    user_content = f"""PROFILO DELLO STUDENTE:
+{json.dumps(profile, ensure_ascii=False, indent=2)}
+
+INFORMAZIONI SUL PROGRAMMA:
+{json.dumps({
+    "universita": candidate.university,
+    "programma": candidate.course,
+    "codice_corso": candidate.course_code,
+    "laurea": candidate.degree,
+    "regione": candidate.region,
+}, ensure_ascii=False, indent=2)}
+
+COMPATIBILITÀ GEOGRAFICA:
+{json.dumps(geographic_context, ensure_ascii=False, indent=2)}
+
+EVIDENZE RECUPERATE DAL PROGRAMMA:
+{evidence}"""
+
     try:
-        response = explanation_llm.invoke(explanation_prompt)
+        with _LLM_SEM:
+            response = explanation_llm.invoke(
+                [
+                    SystemMessage(content=_EXPLANATION_SYSTEM_PROMPT),
+                    HumanMessage(content=user_content),
+                ]
+            )
         explanation = response.content if hasattr(response, "content") else str(response)
         explanation = str(explanation).strip()
         if explanation:
@@ -329,7 +346,7 @@ Restituisci SOLO il testo della spiegazione, senza premesse né markdown.
 
     except Exception as exc:
         print(f"Explanation generation failed for " f"{candidate.university} - {candidate.course}: {exc}")
-        field = profile.get("field_of_interest", "your academic interests")
+        interest = profile.get("field_of_interest", "your academic interests")
         career = profile.get("career_goal", "your career objectives")
 
         degree_description = (
@@ -343,13 +360,13 @@ Restituisci SOLO il testo della spiegazione, senza premesse né markdown.
             f"{candidate.university} come programma universitario. "
             f"{degree_description} Le evidenze recuperate non sono state "
             f"sufficienti per generare una spiegazione dettagliata e affidabile "
-            f"che lo colleghi al tuo interesse per {field} e al tuo obiettivo "
+            f"che lo colleghi al tuo interesse per {interest} e al tuo obiettivo "
             f"professionale di {career}. Ti consiglio di consultare la "
             f"descrizione completa del programma prima di prendere una decisione."
         )
 
 
-def retrieve_universities(profile: dict, riasec=None) -> dict:
+def _retrieve_universities_impl(profile: dict, riasec=None) -> dict:
     """
     Retrieve grounded university programmes and select recommendations.
     `riasec` is an optional RIASECProfile instance. When completed, its
@@ -481,7 +498,8 @@ Restituisci SOLO JSON valido esattamente in questo formato:
     # The selection model is configured for JSON output.
     advisor_llm = llm.get_llm(format="json")
     try:
-        raw_response = advisor_llm.invoke(prompt)
+        with _LLM_SEM:
+            raw_response = advisor_llm.invoke(prompt)
         response_text = raw_response.content if hasattr(raw_response, "content") else str(raw_response)
         try:
             parsed = json.loads(response_text)
@@ -572,31 +590,67 @@ Restituisci SOLO JSON valido esattamente in questo formato:
             }
 
     # Stage 6: generate grounded explanations
+    # explanation_llm = llm.get_llm()
+
+    # final_recommendations = []
+    # for candidate in validated_candidates:
+
+    #     # Generate a specific explanation using:
+    #     # - The student's academic profile.
+    #     # - The programme metadata.
+    #     # - The retrieved programme evidence.
+    #     explanation = _generate_programme_explanation(
+    #         explanation_llm=explanation_llm, profile=recommendation_profile, candidate=candidate
+    #     )
+
+    #     final_recommendations.append(
+    #         {
+    #             "university": candidate.university,
+    #             "course": candidate.course,
+    #             "course_code": candidate.course_code,
+    #             "degree": candidate.degree,
+    #             "region": candidate.region,
+    #             "url": candidate.url,
+    #             "source": candidate.source,
+    #             "why_it_matches": explanation,
+    #         }
+    #     )
     explanation_llm = llm.get_llm()
 
-    final_recommendations = []
-    for candidate in validated_candidates:
+    def _explain_one(candidate: ProgrammeCandidate) -> str:
+        # The semaphore is acquired *inside* the worker so that:
+        #   - we never submit more than max_workers tasks at a time
+        #   - _LLM_SEM remains the single global throttle on Ollama calls
+        with _LLM_SEM:
+            return _generate_programme_explanation(
+                explanation_llm=explanation_llm,
+                profile=recommendation_profile,
+                candidate=candidate,
+            )
 
-        # Generate a specific explanation using:
-        # - The student's academic profile.
-        # - The programme metadata.
-        # - The retrieved programme evidence.
-        explanation = _generate_programme_explanation(
-            explanation_llm=explanation_llm, profile=recommendation_profile, candidate=candidate
-        )
+    if validated_candidates:
+        max_workers = max(1, min(len(validated_candidates), 4))
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            # ex.map preserves the input order, so explanations[i]
+            # belongs to validated_candidates[i]. This is essential:
+            # the numbered output in stage 7 is built from this list.
+            explanations = list(ex.map(_explain_one, validated_candidates))
+    else:
+        explanations = []
 
-        final_recommendations.append(
-            {
-                "university": candidate.university,
-                "course": candidate.course,
-                "course_code": candidate.course_code,
-                "degree": candidate.degree,
-                "region": candidate.region,
-                "url": candidate.url,
-                "source": candidate.source,
-                "why_it_matches": explanation,
-            }
-        )
+    final_recommendations = [
+        {
+            "university": candidate.university,
+            "course": candidate.course,
+            "course_code": candidate.course_code,
+            "degree": candidate.degree,
+            "region": candidate.region,
+            "url": candidate.url,
+            "source": candidate.source,
+            "why_it_matches": explanation,
+        }
+        for candidate, explanation in zip(validated_candidates, explanations)
+    ]
 
     # Stage 7: deterministic final response construction
     lines = []
@@ -628,3 +682,8 @@ Restituisci SOLO JSON valido esattamente in questo formato:
         "retrieval_results": retrieval_results,
         "validated_departments": final_recommendations,
     }
+
+
+def retrieve_universities(profile: dict, riasec=None) -> dict:
+    with _PIPELINE_SEM:
+        return _retrieve_universities_impl(profile, riasec)
