@@ -153,7 +153,7 @@ The first column of `ollama list` **must** match `config.MODEL_URI` exactly.
 ### 4.3 Start the API server
 
 ```bash
-docker compose up university-counselor-app
+docker compose up university-counselor-app-english
 ```
 
 The entrypoint performs the following, in order:
@@ -176,12 +176,12 @@ The **first** start builds the FAISS index. Subsequent starts load from `/app/in
 ### 4.4 Verify the port is published
 
 ```bash
-docker compose port university-counselor-app 8000
+docker compose port university-counselor-app-english 8000
 ```
 
 
 …then  
-`docker compose up -d --force-recreate university-counselor-app`.
+`docker compose up -d --force-recreate university-counselor-app-english`.
 
 ### 4.5 Health check
 
@@ -445,7 +445,7 @@ On exit it calls `POST /end/{session_id}` to free the session.
 ```bash
 # 1. Start the stack
 docker compose up -d ollama
-docker compose up university-counselor-app
+docker compose up university-counselor-app-english
 
 # 2. Wait for the server to be ready
 until curl -sf http://localhost:8000/health >/dev/null; do
@@ -469,14 +469,14 @@ docker compose exec ollama ollama pull gemma4:26b
 
 **After changing any source file** (`src/*.py`): rebuild the image
 (`docker compose build`) and recreate the container
-(`docker compose up -d --force-recreate university-counselor-app`),
+(`docker compose up -d --force-recreate university-counselor-app-english`),
 unless you have a bind mount for live editing.
 
 **After changing models or embeddings**: rebuild the FAISS index.
 
 ```bash
 rm -f index_cache/*.pkl
-docker compose up -d --force-recreate university-counselor-app
+docker compose up -d --force-recreate university-counselor-app-english
 ```
 
 ---
@@ -498,7 +498,7 @@ docker compose build
 docker compose up -d ollama
 docker compose exec ollama ollama list
 docker compose exec ollama ollama pull gemma4:26b
-docker compose up university-counselor-app  - and to another terminal python3 -i ./src/client.py
+docker compose up university-counselor-app-english  - and to another terminal python3 -i ./src/client.py
 ```
 ---
 

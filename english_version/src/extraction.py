@@ -3,12 +3,14 @@ import json
 from typing import Any, Tuple
 from json_repair import repair_json
 from langchain_core.output_parsers import PydanticOutputParser
+from langchain_core.messages import SystemMessage, HumanMessage
 import unicodedata
 import config
 import llm
 import models
 import normalization
 from gliner import GLiNER
+import threading
 
 slot_parser = PydanticOutputParser(pydantic_object=models.SlotExtraction)
 
@@ -522,6 +524,7 @@ class EntityExtractor:
 
     def __init__(self):
         self._model = None
+        self._model_lock = threading.Lock()
         # self.model = GLiNER.from_pretrained("urchade/gliner_multi-v2.1").to(config.DEVICE)
 
         # A simpler regex fallback for common patterns
@@ -577,11 +580,12 @@ class EntityExtractor:
     @property
     def model(self):
         if self._model is None:
-            print("[extraction] Loading GLiNER model (this happens once)... ")
-            self._model = GLiNER.from_pretrained("urchade/gliner_multi-v2.1").to(config.DEVICE)
-            self._model.eval()
-            print("[extraction] GLiNER ready.")
-
+            with self._model_lock:
+                if self._model is None:
+                    print("[extraction] Loading GLiNER model...")
+                    self._model = GLiNER.from_pretrained("urchade/gliner_multi-v2.1").to(config.DEVICE)
+                    self._model.eval()
+                    print("[extraction] GLiNER ready.")
         return self._model
 
     def extract(self, text: str) -> dict:
@@ -609,13 +613,16 @@ class EntityExtractor:
 
 
 _extractor_instance = None
+_extractor_lock = threading.Lock()
 
 
 def get_extractor():
-    """Get the singleton instance of the entity extractor"""
+    """Get the thread-safe singleton instance of the entity extractor"""
     global _extractor_instance
     if _extractor_instance is None:
-        _extractor_instance = EntityExtractor()
+        with _extractor_lock:
+            if _extractor_instance is None:
+                _extractor_instance = EntityExtractor()
     return _extractor_instance
 
 
@@ -672,18 +679,20 @@ User: "I have a PhD in chemistry and I want to stay in academia."
 Output: {"name": null, "region": null, "field_of_interest": null, "academic_background": "phd", "mobility_preference": null, "career_goal": "research"}
 """
 
-
-def verify_and_complete_with_llm(
-    text: str, gliner_entities: dict, profile_state: models.UserProfileState, dialog_context: str = ""
-):
-    prompt = f"""You are an expert slot filler for a university counselling system.
+system_prompt = f"""You are an expert slot filler for a university counselling system.
 Return a JSON object with these keys: gender, region, field_of_interest, academic_background, mobility_preference, career_goal.
 Use null if a slot is not mentioned. Normalise values to standard forms (e.g., 'north' for Milan).
 
 Here are some examples:
 {FEW_SHOT_EXAMPLES}
+"""
 
-Now analyse the following:
+
+def verify_and_complete_with_llm(
+    text: str, gliner_entities: dict, profile_state: models.UserProfileState, dialog_context: str = ""
+):
+
+    human_prompt = f""" Now analyse the following:
 User text:
 {text}
 
@@ -698,7 +707,7 @@ Current profile:
 
 Output ONLY the JSON object, nothing else."""
     try:
-        msg = entity_verification_llm.invoke(prompt)
+        msg = entity_verification_llm.invoke([SystemMessage(content=system_prompt), HumanMessage(content=human_prompt)])
         raw = msg.content if hasattr(msg, "content") else str(msg)
         parsed = parse_slot_output(raw)
         return parsed.model_dump()
@@ -896,15 +905,16 @@ def compute_riasec_profile(scores: dict) -> tuple[str, str, float]:
 
 
 _RIASEC_LLM = None
+_RIASEC_LLM_LOCK = threading.Lock()
 
 
 def _get_riasec_llm():
-    """
-    Get a singleton instance of the LLM for RIASEC answer interpretation.
-    """
+    """Get the thread-safesingleton LLM instance for RIASEC answer interpretation."""
     global _RIASEC_LLM
     if _RIASEC_LLM is None:
-        _RIASEC_LLM = llm.get_llm(format="json")
+        with _RIASEC_LLM_LOCK:
+            if _RIASEC_LLM is None:
+                _RIASEC_LLM = llm.get_llm(format="json")
     return _RIASEC_LLM
 
 
@@ -995,8 +1005,7 @@ If the student answered with a number from 1 to 5, interpret it as:
 If the answer is empty, off-topic, asks a clarifying question, or cannot be
 interpreted as an interest level, return null for valence.
 
-Return ONLY valid JSON in exactly this format (valence MUST be a JSON integer,
-not a string and not a decimal):
+Return ONLY valid JSON in exactly this format (valence MUST be a JSON integer, not a string and not a decimal):
 {{"valence": <integer in [-2,-1,0,1,2] or null>}}
 """
 

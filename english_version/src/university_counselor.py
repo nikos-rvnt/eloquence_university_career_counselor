@@ -2,7 +2,6 @@ import os
 import traceback
 import json
 import re
-
 import threading
 import time
 import logging
@@ -54,13 +53,17 @@ _farewell_re = re.compile(
 )
 
 _main_llm = None
+_main_llm_lock = threading.Lock()  # ensure thread-safe singleton initialization
 
 
 def get_main_llm():
     """Process-wide LLM singleton, shared across all sessions."""
     global _main_llm
     if _main_llm is None:
-        _main_llm = llm.get_llm()
+        with _main_llm_lock:
+            if _main_llm is None:
+                print("[server] Loading main LLM...")
+                _main_llm = llm.get_llm()
     return _main_llm
 
 
@@ -254,6 +257,12 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
         # Force the exact RIASEC question text through the postprocessor.
         self.riasec_response_text = None
         self.force_riasec_response = False
+
+        self.riasec_completed = False
+        self.current_riasec_idx = 0
+        self.riasec_goodbye_pending = False
+
+        self.rag_result = None
 
     def reset(self):
         super().reset()
@@ -605,7 +614,6 @@ Return ONLY the answer text.
         - On success, the grounded recommendation text is stored so it can be returned verbatim on the current or a later recommendation request.
         - On failure, profile collection is not restarted. A subsequent recommendation request can retry the RAG pipeline.
         """
-
         try:
             rag_result = self.recommend()
             self.rag_result = rag_result  # keep it for follow-up Q&A
