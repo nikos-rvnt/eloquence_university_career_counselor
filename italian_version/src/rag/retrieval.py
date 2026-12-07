@@ -590,8 +590,7 @@ class UniversityRAGRetriever:
 
         # Large candidate pool.
         # We retrieve substantially more than 3 programmes because many chunks may belong to the same programme.
-        # candidate_k = max(top_k * 20, final_k * 50, 300)
-        candidate_k = max(top_k * 15, final_k * 35, 250)  # old candidate_k value was rather heavy
+        candidate_k = max(top_k * 10, final_k * 25, 225)  # old candidate_k value was rather heavy
 
         semantic_candidates = self._retrieve_by_regions(
             query_embedding=query_embedding,
@@ -657,7 +656,7 @@ class UniversityRAGRetriever:
             if expanded_compatible:
                 expanded_chunks = [chunk for chunk, _ in expanded_compatible]
                 expanded_pairs = [(query, chunk.text) for chunk in expanded_chunks]
-                expanded_scores = self.reranker.predict(expanded_pairs)
+                expanded_scores = self.reranker.predict(expanded_pairs, batch_size=16)
 
                 expanded_reranked = sorted(
                     zip(expanded_chunks, expanded_scores), key=lambda item: float(item[1]), reverse=True

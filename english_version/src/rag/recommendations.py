@@ -17,7 +17,7 @@ _retriever_lock = threading.Lock()
 MIN_RECOMMENDATIONS = 3
 MAX_RECOMMENDATIONS = 5
 
-MAX_SELECTION_CANDIDATES = 35
+MAX_SELECTION_CANDIDATES = 20
 
 _PIPELINE_SEM = threading.BoundedSemaphore(int(os.getenv("RECOMMENDER_CONCURRENCY", "3")))
 _LLM_SEM = threading.BoundedSemaphore(int(os.getenv("LLM_CONCURRENCY", "3")))
@@ -288,6 +288,37 @@ STRICT RULES:
 - Do not produce a generic explanation that could apply to any university programme.
 """
 
+_SELECTION_SYSTEM_PROMPT = """
+You are an academic programme selection assistant.
+You must select university programmes from a CLOSED DATABASE.
+You MUST select programmes ONLY from the candidate IDs provided.
+
+SELECTION CRITERIA:
+1. FIELD OF INTEREST:
+   Does the programme evidence contain academic subjects or topics related to the student's interests?
+2. ACADEMIC BACKGROUND:
+   Is the programme's degree level appropriate for the student's current educational background?
+3. CAREER GOAL:
+   Does the evidence support a connection with the student's stated professional or academic goals?
+4. GEOGRAPHIC PREFERENCE:
+   Does the programme respect the student's mobility preference?
+5. RIASEC INTERESTS:
+   If "riasec_description" or "riasec_profile" is present in the student profile, prefer programmes whose documented content aligns
+ with the student's dominant RIASEC interest types. Do not invent RIASEC alignments that are not supported by the programme evidence.
+
+IMPORTANT:
+- Prioritize documented academic compatibility.
+- Do not invent connections absent from the evidence.
+- Do not select a programme merely because its name sounds relevant.
+- Select at least three distinct programmes.
+- If none are suitable, return an empty list.
+- Rank candidates by their overall suitability.
+- Prefer candidates with documented evidence supporting multiple profile attributes.
+- Do not invent programme information.
+- Do not select the same programme more than once.
+- Never introduce IDs that are not in the candidate list.
+"""
+
 
 def _generate_programme_explanation(explanation_llm, profile: dict, candidate: ProgrammeCandidate) -> str:
     """
@@ -429,52 +460,24 @@ def _retrieve_universities_impl(profile: dict, riasec=None) -> dict:
         )
 
     # Stage 4: Ask the LLM to select candidate IDs
-    prompt = f"""
-You are an academic programme selection assistant.
-You must select university programmes from a CLOSED DATABASE.
-You MUST select programmes ONLY from the candidate IDs provided.
-
-STUDENT PROFILE:
+    prompt = f"""STUDENT PROFILE:
 {json.dumps(recommendation_profile, ensure_ascii=False, indent=2)}
 
 AVAILABLE PROGRAMMES:
 {json.dumps(candidate_payload, ensure_ascii=False, indent=2)}
 
-SELECTION CRITERIA:
-1. FIELD OF INTEREST:
-   Does the programme evidence contain academic subjects or topics related to the student's interests?
-2. ACADEMIC BACKGROUND:
-   Is the programme's degree level appropriate for the student's current educational background?
-3. CAREER GOAL:
-   Does the evidence support a connection with the student's stated professional or academic goals?
-4. GEOGRAPHIC PREFERENCE:
-   Does the programme respect the student's mobility preference?
-5. RIASEC INTERESTS:
-   If "riasec_description" or "riasec_profile" is present in the student profile, prefer programmes whose documented content aligns
- with the student's dominant RIASEC interest types. Do not invent RIASEC alignments that are not supported by the programme evidence.
-
-IMPORTANT:
-- Prioritize documented academic compatibility.
-- Do not invent connections absent from the evidence.
-- Do not select a programme merely because its name sounds relevant.
-- Select at least three distinct programmes.
-- If none are suitable, return an empty list.
-- Rank candidates by their overall suitability.
-- Prefer candidates with documented evidence supporting multiple profile attributes.
-- Do not invent programme information.
-- Do not select the same programme more than once.
-- Never introduce IDs that are not in the candidate list.
-
 Return ONLY valid JSON in exactly this format:
-{{
+{
     "selected_ids": [0, 1, 2]
-}}
+}
 """
 
     # The selection model is configured for JSON output.
     advisor_llm = llm.get_llm(format="json")
     try:
-        raw_response = advisor_llm.invoke(prompt)
+        raw_response = advisor_llm.invoke(
+            [SystemMessage(content=_SELECTION_SYSTEM_PROMPT), HumanMessage(content=prompt)]
+        )
         response_text = raw_response.content if hasattr(raw_response, "content") else str(raw_response)
         try:
             parsed = json.loads(response_text)

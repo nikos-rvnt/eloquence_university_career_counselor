@@ -563,7 +563,7 @@ class UniversityRAGRetriever:
 
         # Large candidate pool.
         # We retrieve substantially more than 3 programmes because many chunks may belong to the same programme.
-        candidate_k = max(top_k * 15, final_k * 35, 250)
+        candidate_k = max(top_k * 10, final_k * 25, 225)
 
         semantic_candidates = self._retrieve_by_regions(
             query_embedding=query_embedding,

@@ -19,7 +19,7 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 import sdialog
 from sdialog.agents import Agent
 from sdialog.personas import Persona
-from sdialog.server import Server  # noqa: F401  (kept for parity with original file)
+from sdialog.server import Server
 from sdialog.orchestrators import (
     BaseOrchestrator,
     BasePersistentOrchestrator,
@@ -30,13 +30,12 @@ from sdialog.evaluation import LLMJudgeYesNo
 from functools import lru_cache  # noqa: F401
 from pydantic import BaseModel  # noqa: F401
 from langchain_core.output_parsers import PydanticOutputParser
-
+from langchain_core.messages import SystemMessage, HumanMessage
 import rag.recommendations as recommendations
 import extraction
 import llm
 import config
 import models
-import threading
 
 
 def configure_application():
@@ -215,6 +214,43 @@ Ecco l'ultima frase dell'utente:
             traceback.print_exc()
 
         return None
+
+
+_FOLLOWUP_SYSTEM_PROMPT = """Rispondi sempre e solo in italiano, indipendentemente dalla lingua del testo seguente.
+
+Sei un consulente universitario che risponde a una domanda di approfondimento
+su raccomandazioni già fornite.
+
+Il tuo compito:
+1. Se lo studente chiede se è personalmente capace / preparato / adatto ai
+   programmi consigliati, rispondi in modo diretto e onesto. Collega
+   esplicitamente la tua risposta a:
+   - il suo background accademico,
+   - il suo campo di interesse,
+   - il suo obiettivo professionale,
+   - il suo profilo di interessi RIASEC (se presente),
+   - il ragionamento precedente "why_it_matches" per ogni programma.
+2. Se lo studente pone una domanda fattuale su uno dei programmi consigliati
+   (livello della laurea, regione, contenuto, ecc.), rispondi solo usando
+   quanto documentato nel ragionamento "why_it_matches".
+3. Se la domanda richiede informazioni non presenti nel contesto fornito
+   (requisiti specifici di ammissione, prerequisiti matematici esatti,
+   carico di lavoro, classifiche, tassi di occupazione, borse di studio,
+   scadenze, ecc.), dillo chiaramente e consiglia di consultare la pagina
+   ufficiale delle ammissioni del programma o di contattare un tutor
+   accademico.
+4. Se la domanda è fuori tema, dillo con cortesia e offriti di continuare
+   a parlare dei programmi consigliati.
+
+Regole rigide:
+- Non inventare requisiti di ammissione, esami, voti, curricula, carichi di
+  lavoro, sbocchi professionali, borse di studio o classifiche.
+- Non promettere l'ammissione. Non garantire il successo.
+- Non usare il nome o il genere dello studente come fattore di idoneità.
+- Non inventare nuovi programmi o università.
+- Mantieni la risposta tra 3 e 6 frasi e rivolgiti allo studente con "tu".
+- Non ripetere l'intero elenco delle raccomandazioni parola per parola.
+"""
 
 
 class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
@@ -533,42 +569,7 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
 
         recent_context = self.dialogue_tracker.get_recent_context(max_turns=6)
 
-        prompt = f"""Rispondi sempre e solo in italiano, indipendentemente dalla lingua del testo seguente.
-
-Sei un consulente universitario che risponde a una domanda di approfondimento
-su raccomandazioni già fornite.
-
-Il tuo compito:
-1. Se lo studente chiede se è personalmente capace / preparato / adatto ai
-   programmi consigliati, rispondi in modo diretto e onesto. Collega
-   esplicitamente la tua risposta a:
-   - il suo background accademico,
-   - il suo campo di interesse,
-   - il suo obiettivo professionale,
-   - il suo profilo di interessi RIASEC (se presente),
-   - il ragionamento precedente "why_it_matches" per ogni programma.
-2. Se lo studente pone una domanda fattuale su uno dei programmi consigliati
-   (livello della laurea, regione, contenuto, ecc.), rispondi solo usando
-   quanto documentato nel ragionamento "why_it_matches".
-3. Se la domanda richiede informazioni non presenti nel contesto fornito
-   (requisiti specifici di ammissione, prerequisiti matematici esatti,
-   carico di lavoro, classifiche, tassi di occupazione, borse di studio,
-   scadenze, ecc.), dillo chiaramente e consiglia di consultare la pagina
-   ufficiale delle ammissioni del programma o di contattare un tutor
-   accademico.
-4. Se la domanda è fuori tema, dillo con cortesia e offriti di continuare
-   a parlare dei programmi consigliati.
-
-Regole rigide:
-- Non inventare requisiti di ammissione, esami, voti, curricula, carichi di
-  lavoro, sbocchi professionali, borse di studio o classifiche.
-- Non promettere l'ammissione. Non garantire il successo.
-- Non usare il nome o il genere dello studente come fattore di idoneità.
-- Non inventare nuovi programmi o università.
-- Mantieni la risposta tra 3 e 6 frasi e rivolgiti allo studente con "tu".
-- Non ripetere l'intero elenco delle raccomandazioni parola per parola.
-
-PROFILO DELLO STUDENTE:
+        user_content = f"""PROFILO DELLO STUDENTE:
 {json.dumps(profile, ensure_ascii=False, indent=2)}
 
 PROFILO DI INTERESSI RIASEC:
@@ -588,7 +589,9 @@ Restituisci SOLO il testo della risposta, senza premesse né markdown.
 
         try:
             answer_llm = llm.get_llm()
-            response = answer_llm.invoke(prompt)
+            response = answer_llm.invoke(
+                [SystemMessage(content=_FOLLOWUP_SYSTEM_PROMPT), HumanMessage(content=user_content)]
+            )
             text = response.content if hasattr(response, "content") else str(response)
             text = str(text).strip()
             if not text:

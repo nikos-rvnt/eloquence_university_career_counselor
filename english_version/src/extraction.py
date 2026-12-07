@@ -966,6 +966,23 @@ def _coerce_valence(val):
     return None
 
 
+_RIASEC_INTERPRETATION_SYSTEM = """You are scoring a student's answer to a RIASEC interest question.
+
+Interpret the answer as an interest score on this scale:
+  -2 = Strong dislike
+  -1 = Dislike
+   0 = Neutral or mixed
+   1 = Like
+   2 = Strong like
+
+If the student answered with a number from 1 to 5, interpret it as:
+  1 = Strong dislike, 2 = Dislike, 3 = Neutral, 4 = Like, 5 = Strong like.
+
+If the answer is empty, off-topic, asks a clarifying question, or cannot be
+interpreted as an interest level, return null for valence.
+"""
+
+
 def interpret_riasec_answer(question_idx: int, answer_text: str):
     """
     Map a free-text or Likert answer to a valence in {-2,-1,0,1,2}, or None.
@@ -984,33 +1001,20 @@ def interpret_riasec_answer(question_idx: int, answer_text: str):
 
     # Slow path — LLM only for genuinely ambiguous text.
     question = RIASEC_QUESTIONS[question_idx]
-    prompt = f"""You are scoring a student's answer to a RIASEC interest question.
-
-Question asked:
+    prompt = f"""Question asked:
 "{question}"
 
 Student's answer:
 "{answer_text}"
 
-Interpret the answer as an interest score on this scale:
-  -2 = Strong dislike
-  -1 = Dislike
-   0 = Neutral or mixed
-   1 = Like
-   2 = Strong like
-
-If the student answered with a number from 1 to 5, interpret it as:
-  1 = Strong dislike, 2 = Dislike, 3 = Neutral, 4 = Like, 5 = Strong like.
-
-If the answer is empty, off-topic, asks a clarifying question, or cannot be
-interpreted as an interest level, return null for valence.
-
 Return ONLY valid JSON in exactly this format (valence MUST be a JSON integer, not a string and not a decimal):
-{{"valence": <integer in [-2,-1,0,1,2] or null>}}
+{"valence": <integer in [-2,-1,0,1,2] or null>}
 """
 
     try:
-        response = _get_riasec_llm().invoke(prompt)
+        response = _get_riasec_llm().invoke(
+            [SystemMessage(content=_RIASEC_INTERPRETATION_SYSTEM), HumanMessage(content=prompt)]
+        )
         raw = response.content if hasattr(response, "content") else str(response)
         try:
             parsed = json.loads(raw)

@@ -33,25 +33,22 @@ from session_manager import SessionManager
 app = FastAPI(title="University Counselor API", version="1.0.0")
 
 session_manager = SessionManager()
-
-
 import extraction
 import llm
 import rag.recommendations as recommendations
 
+# @app.on_event("startup")
+# def _startup():
+#     uc._ensure_configured()
 
-@app.on_event("startup")
-def _startup():
-    uc._ensure_configured()
-
-    # Eagerly load everything that is expensive and reused per request.
-    retriever = recommendations.get_retriever()
-    _ = retriever.embedding_model
-    _ = retriever.reranker
-    _ = llm.get_llm()  # text client
-    _ = llm.get_llm(format="json")  # selection client
-    _ = extraction.get_extractor().model  # GLiNER for slot extraction
-    print("[startup] All ML models resident.")
+#     # Eagerly load everything that is expensive and reused per request.
+#     retriever = recommendations.get_retriever()
+#     _ = retriever.embedding_model
+#     _ = retriever.reranker
+#     _ = llm.get_llm()  # text client
+#     _ = llm.get_llm(format="json")  # selection client
+#     _ = extraction.get_extractor().model  # GLiNER for slot extraction
+#     print("[startup] All ML models resident.")
 
 
 @app.on_event("startup")

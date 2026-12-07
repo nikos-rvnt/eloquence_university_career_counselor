@@ -17,7 +17,7 @@ _retriever_lock = threading.Lock()
 MIN_RECOMMENDATIONS = 3
 MAX_RECOMMENDATIONS = 5
 
-MAX_SELECTION_CANDIDATES = 35
+MAX_SELECTION_CANDIDATES = 20
 
 _PIPELINE_SEM = threading.BoundedSemaphore(int(os.getenv("RECOMMENDER_CONCURRENCY", "3")))
 _LLM_SEM = threading.BoundedSemaphore(int(os.getenv("LLM_CONCURRENCY", "3")))
@@ -244,7 +244,7 @@ def _get_geographic_fit_context(profile: dict, candidate: ProgrammeCandidate) ->
     }
 
 
-# ── Module-level: built ONCE, at import time ─────────────────────
+# ── Module-level: built ONCE, at import time
 _EXPLANATION_SYSTEM_PROMPT = """Rispondi sempre e solo in italiano, indipendentemente dalla lingua del testo seguente.
 Sei un esperto consulente universitario.
 Il tuo compito è spiegare perché un determinato programma universitario può essere adatto a uno studente.
@@ -289,6 +289,57 @@ REGOLE RIGIDE:
 
 Scrivi direttamente allo studente con tono professionale e utile.
 Restituisci SOLO il testo della spiegazione, senza premesse né markdown.
+"""
+
+_SELECTION_SYSTEM_PROMPT = """Rispondi sempre e solo in italiano, indipendentemente dalla lingua del testo seguente.
+
+Sei un assistente alla selezione di programmi universitari.
+Devi selezionare programmi universitari da un DATABASE CHIUSO.
+Devi selezionare i programmi SOLO tra gli ID candidati forniti.
+
+CRITERI DI SELEZIONE (in ordine di priorità decrescente):
+
+1. CAMPO DI INTERESSE — PRIORITÀ ASSOLUTA:
+   Le evidenze del programma contengono materie o argomenti legati agli
+   interessi dello studente dichiarati in "field_of_interest"?
+   Se la risposta è no, il programma NON deve essere selezionato,
+   indipendentemente da qualsiasi altro criterio.
+
+2. BACKGROUND ACCADEMICO:
+   Il livello della laurea del programma è adeguato al background
+   educativo attuale dello studente?
+
+3. OBIETTIVO PROFESSIONALE:
+   Le evidenze supportano un collegamento con gli obiettivi professionali
+   o accademici dichiarati dallo studente?
+
+4. PREFERENZA GEOGRAFICA:
+   Il programma rispetta le preferenze di mobilità dello studente?
+
+5. INTERESSI RIASEC — SOLO COME TIEBREAKER:
+   Se "riasec_description" o "riasec_profile" è presente nel profilo dello
+   studente, usalo SOLO per ordinare tra loro candidati che soddisfano
+   già il criterio 1. Non preferire MAI un programma RIASEC-compatibile
+   ma con campo di interesse diverso rispetto a un programma con campo
+   di interesse corretto. Il campo di interesse ha priorità assoluta.
+
+IMPORTANTE:
+- Dai priorità alla compatibilità accademica documentata.
+- Non inventare collegamenti assenti dalle evidenze.
+- Non selezionare un programma solo perché il nome sembra rilevante.
+- Seleziona almeno tre programmi distinti.
+- Se nessuno è adatto, restituisci una lista vuota.
+- Ordina i candidati in base alla loro idoneità complessiva.
+- Preferisci candidati con evidenze documentate che supportano più
+  attributi del profilo.
+- Non inventare informazioni sui programmi.
+- Non selezionare lo stesso programma più di una volta.
+- Non introdurre ID che non sono nella lista dei candidati.
+
+Restituisci SOLO JSON valido esattamente in questo formato:
+{
+    "selected_ids": [0, 1, 2]
+}
 """
 
 
@@ -438,68 +489,19 @@ def _retrieve_universities_impl(profile: dict, riasec=None) -> dict:
         )
 
         # Stage 4: ask the LLM to select candidate IDs
-    prompt = f"""Rispondi sempre e solo in italiano, indipendentemente dalla lingua del testo seguente.
-
-Sei un assistente alla selezione di programmi universitari.
-Devi selezionare programmi universitari da un DATABASE CHIUSO.
-Devi selezionare i programmi SOLO tra gli ID candidati forniti.
-
-PROFILO DELLO STUDENTE:
+    user_content = f"""PROFILO DELLO STUDENTE:
 {json.dumps(recommendation_profile, ensure_ascii=False, indent=2)}
 
 PROGRAMMI DISPONIBILI:
-{json.dumps(candidate_payload, ensure_ascii=False, indent=2)}
-
-CRITERI DI SELEZIONE (in ordine di priorità decrescente):
-
-1. CAMPO DI INTERESSE — PRIORITÀ ASSOLUTA:
-   Le evidenze del programma contengono materie o argomenti legati agli
-   interessi dello studente dichiarati in "field_of_interest"?
-   Se la risposta è no, il programma NON deve essere selezionato,
-   indipendentemente da qualsiasi altro criterio.
-
-2. BACKGROUND ACCADEMICO:
-   Il livello della laurea del programma è adeguato al background
-   educativo attuale dello studente?
-
-3. OBIETTIVO PROFESSIONALE:
-   Le evidenze supportano un collegamento con gli obiettivi professionali
-   o accademici dichiarati dallo studente?
-
-4. PREFERENZA GEOGRAFICA:
-   Il programma rispetta le preferenze di mobilità dello studente?
-
-5. INTERESSI RIASEC — SOLO COME TIEBREAKER:
-   Se "riasec_description" o "riasec_profile" è presente nel profilo dello
-   studente, usalo SOLO per ordinare tra loro candidati che soddisfano
-   già il criterio 1. Non preferire MAI un programma RIASEC-compatibile
-   ma con campo di interesse diverso rispetto a un programma con campo
-   di interesse corretto. Il campo di interesse ha priorità assoluta.
-
-IMPORTANTE:
-- Dai priorità alla compatibilità accademica documentata.
-- Non inventare collegamenti assenti dalle evidenze.
-- Non selezionare un programma solo perché il nome sembra rilevante.
-- Seleziona almeno tre programmi distinti.
-- Se nessuno è adatto, restituisci una lista vuota.
-- Ordina i candidati in base alla loro idoneità complessiva.
-- Preferisci candidati con evidenze documentate che supportano più
-  attributi del profilo.
-- Non inventare informazioni sui programmi.
-- Non selezionare lo stesso programma più di una volta.
-- Non introdurre ID che non sono nella lista dei candidati.f
-
-Restituisci SOLO JSON valido esattamente in questo formato:
-{{
-    "selected_ids": [0, 1, 2]
-}}
-"""
+{json.dumps(candidate_payload, ensure_ascii=False, indent=2)}"""
 
     # The selection model is configured for JSON output.
     advisor_llm = llm.get_llm(format="json")
     try:
         with _LLM_SEM:
-            raw_response = advisor_llm.invoke(prompt)
+            raw_response = advisor_llm.invoke(
+                [SystemMessage(content=_SELECTION_SYSTEM_PROMPT), HumanMessage(content=user_content)]
+            )
         response_text = raw_response.content if hasattr(raw_response, "content") else str(raw_response)
         try:
             parsed = json.loads(response_text)

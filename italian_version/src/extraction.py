@@ -434,9 +434,8 @@ MALE_NAMES: dict[str, str] = {
 }
 
 # Combined lookup table.
-# If a name appears in both dicts (e.g. some overlap), the MALE
-# entry is overwritten by FEMALE in this build — but the dicts
-# above were built to be disjoint, so no conflict occurs.
+# If a name appears in both dicts (e.g. some overlap), the MALE entry is overwritten by FEMALE in this build
+#  — but the dicts above were built to be disjoint, so no conflict occurs.
 NAME_TO_GENDER: dict[str, str] = {**{name: "Male" for name in MALE_NAMES}, **{name: "Female" for name in FEMALE_NAMES}}
 
 
@@ -1095,6 +1094,27 @@ def _get_riasec_llm():
     return _RIASEC_LLM
 
 
+_RIASEC_INTERPRETATION_SYSTEM = """Rispondi sempre e solo in italiano, indipendentemente dalla lingua del testo seguente.
+
+Stai valutando la risposta di uno studente a una domanda RIASEC sugli interessi.
+
+Interpreta la risposta come un punteggio di interesse sulla seguente scala:
+  -2 = Forte disinteresse
+  -1 = Disinteresse
+   0 = Neutro o misto
+   1 = Interesse
+   2 = Forte interesse
+
+Se lo studente ha risposto con un numero da 1 a 5, interpretalo così:
+  1 = Forte disinteresse, 2 = Disinteresse, 3 = Neutro, 4 = Interesse, 5 = Forte interesse.
+
+Se la risposta è vuota, fuori tema, pone una domanda di chiarimento o non può essere interpretata come livello di interesse, restituisci null per valence.
+
+Restituisci SOLO JSON valido esattamente in questo formato (il valore di "valence" DEVE essere un intero JSON, non una stringa né un numero decimale):
+{"valence": <intero in [-2,-1,0,1,2] oppure null>}
+"""
+
+
 def interpret_riasec_answer(question_idx: int, answer_text: str):
     """
     Map a free-text or Likert answer to a valence in {-2,-1,0,1,2}, or None.
@@ -1115,34 +1135,17 @@ def interpret_riasec_answer(question_idx: int, answer_text: str):
     # ── Slow path: LLM for genuinely free-text answers ───────────
     question = RIASEC_QUESTIONS[question_idx]
 
-    prompt = f"""Rispondi sempre e solo in italiano, indipendentemente dalla lingua del testo seguente.
-
-Stai valutando la risposta di uno studente a una domanda RIASEC sugli interessi.
-
-Domanda posta:
+    user_prompt = f"""Domanda posta:
 "{question}"
 
 Risposta dello studente:
 "{answer_text}"
-
-Interpreta la risposta come un punteggio di interesse sulla seguente scala:
-  -2 = Forte disinteresse
-  -1 = Disinteresse
-   0 = Neutro o misto
-   1 = Interesse
-   2 = Forte interesse
-
-Se lo studente ha risposto con un numero da 1 a 5, interpretalo così:
-  1 = Forte disinteresse, 2 = Disinteresse, 3 = Neutro, 4 = Interesse, 5 = Forte interesse.
-
-Se la risposta è vuota, fuori tema, pone una domanda di chiarimento o non può essere interpretata come livello di interesse, restituisci null per valence.
-
-Restituisci SOLO JSON valido esattamente in questo formato (il valore di "valence" DEVE essere un intero JSON, non una stringa né un numero decimale):
-{{"valence": <intero in [-2,-1,0,1,2] oppure null>}}
 """
 
     try:
-        response = _get_riasec_llm().invoke(prompt)
+        response = _get_riasec_llm().invoke(
+            [SystemMessage(content=_RIASEC_INTERPRETATION_SYSTEM), HumanMessage(content=user_prompt)]
+        )
         raw = response.content if hasattr(response, "content") else str(response)
         try:
             parsed = json.loads(raw)

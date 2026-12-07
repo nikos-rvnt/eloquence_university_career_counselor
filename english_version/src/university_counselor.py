@@ -31,6 +31,7 @@ from sdialog.evaluation import LLMJudgeYesNo
 from functools import lru_cache
 from pydantic import BaseModel
 from langchain_core.output_parsers import PydanticOutputParser
+from langchain_core.messages import SystemMessage, HumanMessage
 
 import rag.recommendations as recommendations
 import extraction
@@ -215,6 +216,29 @@ Here is the user's latest utterance:
             traceback.print_exc()
 
         return None
+
+
+_FOLLOWUP_SYSTEM_PROMPT = """You are a university career counselor answering a follow-up question about recommendations you have already given.
+
+Your job:
+1. If the student is asking whether they are personally capable of / prepared for / suited to the recommended programmes, answer that directly and honestly. Explicitly connect your answer to:
+   - their academic background,
+   - their field of interest,
+   - their career goal,
+   - their RIASEC interest profile (if present),
+   - the previous "why_it_matches" reasoning for each programme.
+2. If the student is asking a factual question about one of the recommended programmes (degree level, region, content, etc.), answer only using what is documented in the "why_it_matches" reasoning.
+3. If the question requires information that is not present in the supplied context (specific admission requirements, exact maths prerequisites, workload figures, rankings, employment rates, scholarships, deadlines, etc.), say so clearly and recommend checking the programme's official admission page or contacting an academic advisor.
+4. If the question is off-topic, politely say so and offer to continue discussing the recommended programmes.
+
+Strict rules:
+- Do not invent admission requirements, exams, grades, curricula, workload figures, career outcomes, scholarships, or rankings.
+- Do not promise admission. Do not guarantee success.
+- Do not use the student's name or gender as a suitability factor.
+- Do not invent new programmes or universities.
+- Keep the answer to 3-6 sentences and address the student directly as "you".
+- Do not repeat the full recommendation list verbatim.
+"""
 
 
 class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
@@ -552,28 +576,7 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
 
         recent_context = self.dialogue_tracker.get_recent_context(max_turns=6)
 
-        prompt = f"""You are a university career counselor answering a follow-up question about recommendations you have already given.
-
-Your job:
-1. If the student is asking whether they are personally capable of / prepared for / suited to the recommended programmes, answer that directly and honestly. Explicitly connect your answer to:
-   - their academic background,
-   - their field of interest,
-   - their career goal,
-   - their RIASEC interest profile (if present),
-   - the previous "why_it_matches" reasoning for each programme.
-2. If the student is asking a factual question about one of the recommended programmes (degree level, region, content, etc.), answer only using what is documented in the "why_it_matches" reasoning.
-3. If the question requires information that is not present in the supplied context (specific admission requirements, exact maths prerequisites, workload figures, rankings, employment rates, scholarships, deadlines, etc.), say so clearly and recommend checking the programme's official admission page or contacting an academic advisor.
-4. If the question is off-topic, politely say so and offer to continue discussing the recommended programmes.
-
-Strict rules:
-- Do not invent admission requirements, exams, grades, curricula, workload figures, career outcomes, scholarships, or rankings.
-- Do not promise admission. Do not guarantee success.
-- Do not use the student's name or gender as a suitability factor.
-- Do not invent new programmes or universities.
-- Keep the answer to 3-6 sentences and address the student directly as "you".
-- Do not repeat the full recommendation list verbatim.
-
-STUDENT PROFILE:
+        user_content = f"""STUDENT PROFILE:
 {json.dumps(profile, ensure_ascii=False, indent=2)}
 
 RIASEC INTEREST PROFILE:
@@ -593,7 +596,9 @@ Return ONLY the answer text.
 
         try:
             answer_llm = llm.get_llm()
-            response = answer_llm.invoke(prompt)
+            response = answer_llm.invoke(
+                [SystemMessage(content=_FOLLOWUP_SYSTEM_PROMPT), HumanMessage(content=user_content)]
+            )
             text = response.content if hasattr(response, "content") else str(response)
             text = str(text).strip()
             if not text:
