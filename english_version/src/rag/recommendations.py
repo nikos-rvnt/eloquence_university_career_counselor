@@ -17,7 +17,7 @@ _retriever_lock = threading.Lock()
 MIN_RECOMMENDATIONS = 3
 MAX_RECOMMENDATIONS = 5
 
-MAX_SELECTION_CANDIDATES = 20
+MAX_SELECTION_CANDIDATES = 18
 
 _PIPELINE_SEM = threading.BoundedSemaphore(int(os.getenv("RECOMMENDER_CONCURRENCY", "3")))
 _LLM_SEM = threading.BoundedSemaphore(int(os.getenv("LLM_CONCURRENCY", "3")))
@@ -154,9 +154,6 @@ RECOMMENDATION_PROFILE_FIELDS = (
     "region",
     "mobility_preference",
 )
-
-# Limit the number of candidates sent to the selection LLM.
-MAX_SELECTION_CANDIDATES = 30
 
 
 def _get_recommendation_profile(profile: dict) -> dict:
@@ -317,6 +314,12 @@ IMPORTANT:
 - Do not invent programme information.
 - Do not select the same programme more than once.
 - Never introduce IDs that are not in the candidate list.
+
+Return ONLY valid JSON in exactly this format:
+{{
+    "selected_ids": [0, 1, 2]
+
+}}
 """
 
 
@@ -465,19 +468,15 @@ def _retrieve_universities_impl(profile: dict, riasec=None) -> dict:
 
 AVAILABLE PROGRAMMES:
 {json.dumps(candidate_payload, ensure_ascii=False, indent=2)}
-
-Return ONLY valid JSON in exactly this format:
-{
-    "selected_ids": [0, 1, 2]
-}
 """
 
     # The selection model is configured for JSON output.
     advisor_llm = llm.get_llm(format="json")
     try:
-        raw_response = advisor_llm.invoke(
-            [SystemMessage(content=_SELECTION_SYSTEM_PROMPT), HumanMessage(content=prompt)]
-        )
+        with _LLM_SEM:
+            raw_response = advisor_llm.invoke(
+                [SystemMessage(content=_SELECTION_SYSTEM_PROMPT), HumanMessage(content=prompt)]
+            )
         response_text = raw_response.content if hasattr(raw_response, "content") else str(raw_response)
         try:
             parsed = json.loads(response_text)

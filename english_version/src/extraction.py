@@ -727,72 +727,263 @@ PROFILE_SLOTS = (
 )
 
 
-def update_profile_from_text(
-    text: str, profile_state: models.UserProfileState, dialogue_tracker: models.DialogueTurnsTracker
+# Confidence threshold for accepting GLiNER predictions without LLM verification.
+GLINER_CONFIDENCE_THRESHOLD = 0.64
+
+
+# Map GLiNER labels to the corresponding profile slots and normalizers.
+GLINER_SLOT_MAPPING = {
+    "NAME": ("name", normalization.normalize_name),
+    "REGION": ("region", normalization.normalize_region),
+    "FIELD_OF_INTEREST": (
+        "field_of_interest",
+        normalization.normalize_field_of_interest,
+    ),
+    "ACADEMIC_BACKGROUND": (
+        "academic_background",
+        normalization.normalize_academic_background,
+    ),
+    "CAREER_GOAL": (
+        "career_goal",
+        normalization.normalize_career_goal,
+    ),
+    "MOBILITY_PREFERENCE": (
+        "mobility_preference",
+        normalization.normalize_mobility,
+    ),
+}
+
+
+def get_gliner_slot_updates(gliner_entities: dict) -> tuple[dict, dict]:
+    """
+    Convert GLiNER predictions into normalized profile updates.
+    Special handling:
+      - Rejects "I" when predicted as NAME.
+      - Rejected predictions do not contribute to slot confidence.
+      - Other entity predictions are processed normally.
+
+    Returns:
+        heuristic_updates:
+            {slot: (normalized_value, confidence, "gliner")}
+        slot_scores:
+            {slot: confidence}
+    """
+
+    heuristic_updates = {}
+    slot_scores = {}
+
+    for gliner_label, (slot_name, normalizer) in GLINER_SLOT_MAPPING.items():
+
+        entities = gliner_entities.get(gliner_label, [])
+
+        # Keep only predictions originating from GLiNER.
+        gliner_predictions = [entity for entity in entities if entity.get("source") == "gliner"]
+
+        if not gliner_predictions:
+            continue
+
+        # Reject invalid NAME predictions (such as "I" that outputs falsely recognizes as a name)
+        if slot_name == "name":
+            valid_predictions = []
+
+            for entity in gliner_predictions:
+                entity_text = str(entity.get("text", "")).strip()
+
+                # Reject the pronoun "I" (case-insensitive).
+                if entity_text.casefold() == "i":
+                    print("[extraction] Rejected invalid NAME prediction " f"from GLiNER: {entity_text!r}")
+                    continue
+
+                valid_predictions.append(entity)
+
+            gliner_predictions = valid_predictions
+
+            # Do not update the name slot if all predictions were rejected.
+            if not gliner_predictions:
+                continue
+
+        # Select the highest-confidence valid prediction.
+        best_entity = max(gliner_predictions, key=lambda entity: float(entity.get("score", 0.0)))
+
+        entity_text = best_entity.get("text")
+        confidence = float(best_entity.get("score", 0.0))
+
+        normalized_value = normalizer(entity_text)
+
+        if normalized_value is not None:
+            slot_scores[slot_name] = confidence
+
+            heuristic_updates[slot_name] = (
+                normalized_value,
+                confidence,
+                "gliner",
+            )
+
+    return heuristic_updates, slot_scores
+
+
+def should_call_entity_llm(
+    gliner_entities: dict,
+    slot_scores: dict,
+    threshold: float = GLINER_CONFIDENCE_THRESHOLD,
+) -> bool:
+    """
+    Decide whether Gemma entity verification is necessary.
+
+    Call Gemma when:
+      1. GLiNER did not return any actual NER predictions.
+      2. At least one GLiNER prediction has confidence < threshold.
+
+    Regex fallback predictions do not count as GLiNER predictions.
+    """
+
+    has_gliner_predictions = any(
+        entity.get("source") == "gliner" for entities in gliner_entities.values() for entity in entities
+    )
+
+    # No GLiNER predictions: allow Gemma to act as fallback.
+    if not has_gliner_predictions:
+        return True
+
+    # At least one low-confidence GLiNER slot: use Gemma verification.
+    return any(confidence < threshold for confidence in slot_scores.values())
+
+
+def apply_llm_updates(
+    llm_updates: dict,
+    profile_state,
+    slot_scores: dict,
+    threshold: float = GLINER_CONFIDENCE_THRESHOLD,
 ) -> dict:
     """
-    Update the user profile state from the input text.
-    Returns a dict with the updated profile, confidence, sources, and debug info.
+    Apply LLM predictions only to slots that do not already have
+    a sufficiently confident GLiNER prediction.
+
+    This prevents Gemma from overwriting reliable GLiNER results.
     """
-    gliner_entities = get_extractor().extract(text)
-    context = dialogue_tracker.get_recent_context() if dialogue_tracker else ""
 
-    llm_updates = verify_and_complete_with_llm(text, gliner_entities, profile_state, context)
-    print("\nLLM verification result:", llm_updates)
+    applied_updates = {}
 
-    # Heuristic updates from GLiNER (unchanged loop, but using improved normalisers)
-    heuristic_updates = {}
-    for gliner_label, slot_name, normalizer in [
-        # ("GENDER", "gender", normalization.normalize_gender),
-        ("NAME", "name", normalization.normalize_name),
-        ("REGION", "region", normalization.normalize_region),
-        ("FIELD_OF_INTEREST", "field_of_interest", normalization.normalize_field_of_interest),
-        ("ACADEMIC_BACKGROUND", "academic_background", normalization.normalize_academic_background),
-        ("CAREER_GOAL", "career_goal", normalization.normalize_career_goal),
-        ("MOBILITY_PREFERENCE", "mobility_preference", normalization.normalize_mobility),
-    ]:
-        if gliner_label in gliner_entities:
-            ent_text, score = best_entity_text(gliner_entities[gliner_label])
-            val = normalizer(ent_text)
-            if val is not None:
-                heuristic_updates[slot_name] = (val, score, "gliner")
-
-    print(f"Current entities heuristic : {heuristic_updates}\n\n")
-    print(f"Current entities llmupdates : {llm_updates}\n\n")
-
-    # Apply heuristic first
-    for slot, (val, score, source) in heuristic_updates.items():
-        profile_state.update_slot(slot, val, score, source)
-
-    # Apply LLM results
     for slot in PROFILE_SLOTS:
-        raw_val = llm_updates.get(slot)
-        if raw_val is None:
-            continue
-        val = raw_val if not isinstance(raw_val, dict) else raw_val.get("value", raw_val)
-        score = 0.65
-        if isinstance(raw_val, dict) and "confidence" in raw_val:
-            score = float(raw_val["confidence"])
 
-        # Normalise again with the same functions
+        raw_value = llm_updates.get(slot)
+        if raw_value is None:
+            continue
+
+        # Preserve high-confidence GLiNER predictions.
+        gliner_confidence = slot_scores.get(slot)
+        if gliner_confidence is not None and gliner_confidence >= threshold:
+            continue
+
+        if isinstance(raw_value, dict):
+            value = raw_value.get("value")
+            confidence = float(raw_value.get("confidence", 0.65))
+        else:
+            value = raw_value
+            confidence = 0.65
+
+        # Reject invalid name predictions.
+        if slot == "name" and isinstance(value, str):
+            if value.strip().casefold() == "i":
+                print("[extraction] Rejected invalid NAME prediction from Gemma: 'I'")
+                continue
+
         normalizer = normalization.NORMALIZERS.get(slot)
         if normalizer is not None:
-            val = normalizer(val)
+            value = normalizer(value)
 
-        if val is not None:
-            profile_state.update_slot(slot, val, score, "llm")
+        if value is None:
+            continue
 
+        profile_state.update_slot(slot, value, confidence, "llm")
+
+        applied_updates[slot] = {
+            "value": value,
+            "confidence": confidence,
+        }
+
+    return applied_updates
+
+
+def update_profile_from_text(
+    text: str,
+    profile_state: models.UserProfileState,
+    dialogue_tracker: models.DialogueTurnsTracker,
+) -> dict:
+    """
+    Update the user profile using GLiNER as the primary extractor
+    and Gemma as a conditional fallback.
+
+    Gemma is invoked only when:
+      - GLiNER produces no NER predictions; or
+      - at least one GLiNER prediction has confidence < 0.70.
+
+    High-confidence GLiNER predictions are never overwritten by
+    the LLM fallback.
+    """
+
+    # Primary extraction: GLiNER
+    gliner_entities = get_extractor().extract(text)
+
+    # Convert GLiNER predictions into normalized profile updates.
+    heuristic_updates, slot_scores = get_gliner_slot_updates(gliner_entities)
+
+    # apply GLiNER predictions
+    for slot, (value, confidence, source) in heuristic_updates.items():
+        profile_state.update_slot(
+            slot,
+            value,
+            confidence,
+            source,
+        )
+
+    ## call also Gemma for NER if any GLiNER entity is missing or has low confidence
+    context = dialogue_tracker.get_recent_context() if dialogue_tracker else ""
+
+    llm_updates = {}
+    llm_was_called = should_call_entity_llm(gliner_entities, slot_scores)
+
+    if llm_was_called:
+        print("[extraction] Low-confidence or missing GLiNER NER. " "Calling Gemma for entity verification.")
+        llm_updates = verify_and_complete_with_llm(text, gliner_entities, profile_state, context)
+
+        # Apply LLM predictions only to slots without reliable GLiNER predictions.
+        applied_llm_updates = apply_llm_updates(llm_updates, profile_state, slot_scores)
+
+    else:
+
+        print(
+            "[extraction] All GLiNER predictions meet the "
+            f"{GLINER_CONFIDENCE_THRESHOLD:.2f} confidence threshold. "
+            "Skipping Gemma verification."
+        )
+
+        applied_llm_updates = {}
+
+    # the following prints are just for debugging
     print("\n**Entity Debug**")
-    print("User Utterance:")
+    print("User utterance:")
     print(text)
-    print("\nRECOGNIZED ENTITIES (GLiNER):")
+
+    print("\nGLiNER entities:")
     print(json.dumps(gliner_entities, indent=2, ensure_ascii=False))
-    print("\nLLM SLOT CANDIDATES:")
+
+    print("\nGLiNER slot confidence:")
+    print(json.dumps(slot_scores, indent=2, ensure_ascii=False))
+
+    print("\nGemma invoked:")
+    print(llm_was_called)
+
+    print("\nGemma raw candidates:")
     print(json.dumps(llm_updates, indent=2, ensure_ascii=False))
 
-    print("\nUPDATED PROFILE:")
+    print("\nGemma updates applied:")
+    print(json.dumps(applied_llm_updates, indent=2, ensure_ascii=False))
+
+    print("\nUpdated profile:")
     print(json.dumps(profile_state.profile, indent=2, ensure_ascii=False))
-    print("\nSLOT CONFIDENCE:")
+
+    print("\nSlot confidence:")
     print(json.dumps(profile_state.confidence, indent=2, ensure_ascii=False))
 
     return {
@@ -800,8 +991,86 @@ def update_profile_from_text(
         "confidence": profile_state.confidence,
         "sources": profile_state.sources,
         "gliner_entities": gliner_entities,
-        "llm_updates": llm_updates,
+        "llm_updates": applied_llm_updates,
+        "llm_was_called": llm_was_called,
     }
+
+
+# def update_profile_from_text(
+#     text: str, profile_state: models.UserProfileState, dialogue_tracker: models.DialogueTurnsTracker
+# ) -> dict:
+#     """
+#     Update the user profile state from the input text.
+#     Returns a dict with the updated profile, confidence, sources, and debug info.
+#     """
+#     gliner_entities = get_extractor().extract(text)
+#     context = dialogue_tracker.get_recent_context() if dialogue_tracker else ""
+
+#     llm_updates = verify_and_complete_with_llm(text, gliner_entities, profile_state, context)
+#     print("\nLLM verification result:", llm_updates)
+
+#     # Heuristic updates from GLiNER (unchanged loop, but using improved normalisers)
+#     heuristic_updates = {}
+#     for gliner_label, slot_name, normalizer in [
+#         # ("GENDER", "gender", normalization.normalize_gender),
+#         ("NAME", "name", normalization.normalize_name),
+#         ("REGION", "region", normalization.normalize_region),
+#         ("FIELD_OF_INTEREST", "field_of_interest", normalization.normalize_field_of_interest),
+#         ("ACADEMIC_BACKGROUND", "academic_background", normalization.normalize_academic_background),
+#         ("CAREER_GOAL", "career_goal", normalization.normalize_career_goal),
+#         ("MOBILITY_PREFERENCE", "mobility_preference", normalization.normalize_mobility),
+#     ]:
+#         if gliner_label in gliner_entities:
+#             ent_text, score = best_entity_text(gliner_entities[gliner_label])
+#             val = normalizer(ent_text)
+#             if val is not None:
+#                 heuristic_updates[slot_name] = (val, score, "gliner")
+
+#     print(f"Current entities heuristic : {heuristic_updates}\n\n")
+#     print(f"Current entities llmupdates : {llm_updates}\n\n")
+
+#     # Apply heuristic first
+#     for slot, (val, score, source) in heuristic_updates.items():
+#         profile_state.update_slot(slot, val, score, source)
+
+#     # Apply LLM results
+#     for slot in PROFILE_SLOTS:
+#         raw_val = llm_updates.get(slot)
+#         if raw_val is None:
+#             continue
+#         val = raw_val if not isinstance(raw_val, dict) else raw_val.get("value", raw_val)
+#         score = 0.65
+#         if isinstance(raw_val, dict) and "confidence" in raw_val:
+#             score = float(raw_val["confidence"])
+
+#         # Normalise again with the same functions
+#         normalizer = normalization.NORMALIZERS.get(slot)
+#         if normalizer is not None:
+#             val = normalizer(val)
+
+#         if val is not None:
+#             profile_state.update_slot(slot, val, score, "llm")
+
+#     print("\n**Entity Debug**")
+#     print("User Utterance:")
+#     print(text)
+#     print("\nRECOGNIZED ENTITIES (GLiNER):")
+#     print(json.dumps(gliner_entities, indent=2, ensure_ascii=False))
+#     print("\nLLM SLOT CANDIDATES:")
+#     print(json.dumps(llm_updates, indent=2, ensure_ascii=False))
+
+#     print("\nUPDATED PROFILE:")
+#     print(json.dumps(profile_state.profile, indent=2, ensure_ascii=False))
+#     print("\nSLOT CONFIDENCE:")
+#     print(json.dumps(profile_state.confidence, indent=2, ensure_ascii=False))
+
+#     return {
+#         "profile": profile_state.profile,
+#         "confidence": profile_state.confidence,
+#         "sources": profile_state.sources,
+#         "gliner_entities": gliner_entities,
+#         "llm_updates": llm_updates,
+#     }
 
 
 # ------------------- RIASEC part -----------------------------------
@@ -1008,7 +1277,7 @@ Student's answer:
 "{answer_text}"
 
 Return ONLY valid JSON in exactly this format (valence MUST be a JSON integer, not a string and not a decimal):
-{"valence": <integer in [-2,-1,0,1,2] or null>}
+{{"valence": <integer in [-2,-1,0,1,2] or null>}}
 """
 
     try:

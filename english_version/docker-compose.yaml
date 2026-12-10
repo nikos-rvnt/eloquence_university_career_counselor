@@ -44,15 +44,15 @@ services:
     image: ollama/ollama:latest
     container_name: university-counselor-english-ollama
     environment:
-      - NVIDIA_VISIBLE_DEVICES:all
-      - NVIDIA_DRIVER_CAPABILITIES:compute,utility
-      - OLLAMA_NUM_PARALLEL:1   
-      - OLLAMA_MAX_LOADED_MODELS:1
-      - OLLAMA_KEEP_ALIVE:30m     # avoid re-loading gemma4 between turns
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - OLLAMA_NUM_PARALLEL=2   
+      - OLLAMA_MAX_LOADED_MODELS=1
+      - OLLAMA_KEEP_ALIVE=30m     # avoid re-loading gemma4 between turns
       - OLLAMA_CONTEXT_LENGTH=4096
       - OLLAMA_FLASH_ATTENTION=1
     volumes:
-      - ollama_models:/root/.ollama
+      - ollama_data:/root/.ollama
     ports:
       - "11433:11434"
     deploy:
@@ -69,3 +69,4 @@ services:
 volumes:
   ollama_models:
   hf_cache:
+  ollama_data:

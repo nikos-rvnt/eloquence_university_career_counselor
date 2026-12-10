@@ -414,7 +414,9 @@ class ProfileCollectionOrchestrator(BasePersistentOrchestrator):
         """
         question = extraction.RIASEC_QUESTIONS[idx]
         total = len(extraction.RIASEC_QUESTIONS)
-        options_lines = "Options: Strongly dislike: -2, Dislike: -1, Neutral: 0, Like: 1, Strongly like: 2."
+        options_lines = (
+            "\nOptions: \n- Strongly dislike: -2\n- Dislike: -1\n- Neutral: 0\n- Like: 1\n- Strongly like: 2"
+        )
 
         progress = f"[Question {idx + 1}/{total}]"
         parts: list[str] = []
